@@ -2169,7 +2169,7 @@ export default function AdminDashboard() {
                   <svg className="h-4 w-4 flex-shrink-0 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
                   </svg>
-                  {!isSidebarCollapsed && <span>Build For Tomorrow</span>}
+                  {!isSidebarCollapsed && <span>HACKNOVA 2027</span>}
                 </button>
                 <button onClick={() => setActiveTab('Verification')} className={getNavClass('Verification')}>
                   <svg className="h-4 w-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">

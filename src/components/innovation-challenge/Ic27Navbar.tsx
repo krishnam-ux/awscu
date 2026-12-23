@@ -31,10 +31,10 @@ export default function Ic27Navbar({ registrationPage = false }: { registrationP
       }`}
     >
       <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 h-[72px] flex items-center justify-between gap-4">
-        {/* Original BUILD FOR TOMORROW geometric monogram & wordmark */}
+        {/* Original HACKNOVA 2027 geometric monogram & wordmark */}
         <Link
           href="/innovation-challenge-2027"
-          aria-label="BUILD FOR TOMORROW Home"
+          aria-label="HACKNOVA 2027 Home"
           className="flex items-center gap-3 group shrink-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#E8491D]"
         >
           <svg
@@ -43,14 +43,23 @@ export default function Ic27Navbar({ registrationPage = false }: { registrationP
             fill="none"
             aria-hidden="true"
           >
-            <path d="M5 7 L19 7 C24.5 7 28 9.8 28 14 C28 16.7 26.4 18.5 24 19.3 C27.2 20.1 29.5 22.3 29.5 25.4 C29.5 29.6 26 32 20 32 L5 32 Z" stroke="#F2EEE6" strokeWidth="2.4" />
-            <path d="M12 13 L18.5 13 C20.5 13 21.8 13.9 21.8 15.5 C21.8 17.1 20.5 18 18.5 18 L12 18 Z" fill="#F2EEE6" />
-            <path d="M12 21.5 L20 21.5 L27 14.5 L30.5 14.5 L22.5 26.5 L12 26.5 Z" fill="#E8491D" />
+            <path d="M6 6.5 L12.5 5 L12.5 31 L6 29.5 Z" fill="#F2EEE6" />
+            <path d="M23.5 5 L30 6.5 L30 29.5 L23.5 31 Z" fill="#F2EEE6" />
+            <path d="M3 22.8 L33 13.2 L33 16.4 L3 26 Z" fill="#E8491D" />
+            <path
+              d="M18 11.2 L19.45 16.55 L24.8 18 L19.45 19.45 L18 24.8 L16.55 19.45 L11.2 18 L16.55 16.55 Z"
+              fill="#F2EEE6"
+              className="transition-transform duration-300 origin-center group-hover:scale-110"
+            />
           </svg>
 
-          <span className="flex items-center gap-2 leading-none">
-            <span className="hn-display font-bold uppercase text-[#F2EEE6] text-[13px] sm:text-[15px] tracking-[0.12em]">
-              BUILD FOR <span className="text-[#E8491D]">TOMORROW</span>
+          <span className="flex items-center gap-2.5 leading-none">
+            <span className="hn-display font-bold uppercase text-[#F2EEE6] text-[15px] sm:text-[17px] tracking-[0.14em]">
+              HACKNOVA
+            </span>
+            <span className="h-3.5 w-[1px] bg-[#E8491D]" aria-hidden="true" />
+            <span className="hn-mono font-medium text-[11px] sm:text-[12px] tracking-[0.18em] text-[#E8491D]">
+              2027
             </span>
           </span>
         </Link>

@@ -106,7 +106,6 @@ export default function Navbar() {
     { label: 'Events', href: '/events' },
     { label: 'Sponsorship', href: '/sponsorship' },
     ...(isExamPublished ? [{ label: 'Exams', href: '/exam' }] : []),
-    { label: 'Resources', href: '/resources' },
     { label: 'Verification', href: '/verification' },
     { label: 'Leadership', href: '/leadership' },
     { label: 'Feedback', href: '/feedback' }

@@ -47,7 +47,7 @@ export async function sendViaAwsSesSmtp(params: {
   });
 
   const info = await transporter.sendMail({
-    from: `"BUILD FOR TOMORROW" <${status.fromEmail}>`,
+    from: `"HACKNOVA 2027" <${status.fromEmail}>`,
     to: params.to,
     subject: params.subject,
     html: params.html,

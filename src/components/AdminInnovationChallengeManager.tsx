@@ -599,7 +599,7 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             <span>Teams of 2–3 · Two-Round Challenge</span>
           </div>
           <h2 className="text-xl font-display font-extrabold mt-1">
-            BUILD FOR TOMORROW — 2-Day Online Innovation Hackathon
+            HACKNOVA 2027 — 2-Day Online Innovation Hackathon
           </h2>
           <p className="text-xs text-slate-300 mt-1">
             Manage 2–3 member teams, coupons (BUILD50), internal fee eligibility, S3/PPT reviews, weighted judging (25/25/20/20/10), Google Meet finals, winners &amp; emails.

@@ -86,6 +86,54 @@ export default async function Home() {
       {/* 1. HERO SLIDER SECTION */}
       <HeroSlider />
 
+      {/* 1B. FEATURED HACKATHON — HACKNOVA 2027 (High-visibility placement) */}
+      <section className="relative bg-[#0A0A0C] text-[#F2EEE6] border-b border-[#E8491D]/40 overflow-hidden">
+        <div className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div className="lg:col-span-8 space-y-4">
+              <div className="flex flex-wrap items-center gap-2.5 text-[10px] font-mono uppercase tracking-[0.18em]">
+                <span className="inline-flex items-center px-2.5 py-1 bg-[#E8491D] text-[#0A0A0C] font-bold">
+                  Featured Hackathon
+                </span>
+                <span className="text-[#F2EEE6]/70">
+                  48 Hours · Online · Teams of 2–3 · Build With AWS
+                </span>
+              </div>
+
+              <h2 className="font-display font-extrabold text-3xl sm:text-4xl lg:text-5xl tracking-tight leading-[1.02]">
+                HACK<span className="text-[#E8491D]">NOVA</span>{' '}
+                <span className="font-normal text-[#F2EEE6]/70">2027</span>
+              </h2>
+
+              <p className="text-xs sm:text-sm text-[#D4D0C8] leading-relaxed max-w-2xl">
+                Innovate. Build. Present. Inspire. Collaborate with college students for 48 hours to build real-world solutions powered by AWS services — Round 01 PPT &amp; prototype submission leading to Round 02 live jury finals on Google Meet.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono text-[#F2EEE6]/80 pt-1">
+                <span>Fee: <strong className="text-white">₹200 / team</strong></span>
+                <span className="text-[#E8491D]">Coupon BUILD50 → ₹150 / team</span>
+                <span>Rewards ≈ <strong className="text-white">₹28,000</strong></span>
+              </div>
+            </div>
+
+            <div className="lg:col-span-4 flex flex-col sm:flex-row lg:flex-col gap-3">
+              <Link
+                href="/innovation-challenge-2027/register"
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#E8491D] hover:bg-[#d13f17] text-white font-display font-bold text-xs sm:text-sm uppercase tracking-wider transition-colors"
+              >
+                <span>Register Your Team</span>
+                <span aria-hidden="true">&rarr;</span>
+              </Link>
+              <Link
+                href="/innovation-challenge-2027"
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 border border-[#F2EEE6]/30 hover:border-[#E8491D] text-[#F2EEE6] font-display font-semibold text-xs sm:text-sm uppercase tracking-wider transition-colors"
+              >
+                <span>Explore HACKNOVA 2027</span>
+              </Link>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* 2. COMMUNITY SNAPSHOT (Light Gray Background, py-8 spacing, dividers) */}
       <section className="bg-[#F5F7FA] border-b border-border-gray py-8">

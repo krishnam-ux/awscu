@@ -21,7 +21,7 @@ import {
 import type { SchedulePhase, WinnerAnnouncement } from '@/types/innovationChallenge';
 
 const TICKER_ITEMS = [
-  'BUILD FOR TOMORROW',
+  'HACKNOVA 2027',
   'INNOVATE. BUILD. PRESENT. INSPIRE.',
   'TEAMS OF 2–3 · CROSS-COLLEGE ALLOWED',
   '06 FINAL THEMES',
@@ -181,7 +181,10 @@ export default function Ic27LandingClient() {
           {/* Monumental Display Wordmark Headline */}
           <div className="hn-enter hn-enter-d1 py-3 sm:py-4 lg:py-4 border-b border-[#F2EEE6]/14">
             <h1 className="hn-display font-bold uppercase text-[#F2EEE6] tracking-[-0.045em] leading-[0.88] text-[clamp(2.5rem,7.2vw,6.4rem)]">
-              BUILD FOR <span className="text-[#E8491D]">TOMORROW</span>
+              HACK<span className="text-[#E8491D]">NOVA</span>
+              <span className="block sm:inline-block sm:ml-6 mt-1 sm:mt-0 font-normal text-[#F2EEE6]/35 tracking-[-0.03em] text-[clamp(1.85rem,4.4vw,3.9rem)] align-baseline">
+                2027
+              </span>
             </h1>
           </div>
 
@@ -216,7 +219,7 @@ export default function Ic27LandingClient() {
               >
                 <img
                   src="/images/ic27/students-brainstorming.jpg"
-                  alt="College students collaborating around laptops and sketches during BUILD FOR TOMORROW"
+                  alt="College students collaborating around laptops and sketches during HACKNOVA 2027"
                   loading="eager"
                   className="h-full w-full object-cover object-center"
                 />
@@ -992,7 +995,7 @@ export default function Ic27LandingClient() {
         <div className="max-w-[1440px] mx-auto flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div className="space-y-1">
             <div className="hn-display font-bold uppercase text-sm tracking-[0.14em] text-[#F2EEE6]">
-              BUILD FOR <span className="text-[#E8491D]">TOMORROW</span>
+              HACKNOVA <span className="text-[#E8491D]">2027</span>
             </div>
             <div className="text-xs">
               Presented by {IC27_EVENT_META.organizer}

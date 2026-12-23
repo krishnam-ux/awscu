@@ -9,10 +9,10 @@ import type { ChallengeTheme, SchedulePhase } from '@/types/innovationChallenge'
 export const IC27_EVENT_META = {
   slug: 'innovation-challenge-2027',
   shortCode: 'BFT27',
-  brandName: 'BUILD FOR TOMORROW',
+  brandName: 'HACKNOVA 2027',
   badgeLabel: '2-DAY ONLINE HACKATHON',
-  title: 'BUILD FOR TOMORROW',
-  fullTitle: 'BUILD FOR TOMORROW — 2-Day Online Innovation Hackathon',
+  title: 'HACKNOVA 2027',
+  fullTitle: 'HACKNOVA 2027 — 2-Day Online Innovation Hackathon',
   tagline: 'Innovate. Build. Present. Inspire.',
   organizer: 'AWS Student Builder Group, Chandigarh University, Uttar Pradesh, Lucknow Campus',
   organizerShort: 'AWS SBG · CU-UP',
@@ -76,7 +76,7 @@ export const IC27_TWO_ROUND_STRUCTURE = [
 export const IC27_ABOUT_COPY = {
   title: 'Build something that earns its place in the real world.',
   paragraphs: [
-    'BUILD FOR TOMORROW is a 2-day online innovation hackathon organized by AWS Student Builder Group, Chandigarh University, Uttar Pradesh, Lucknow Campus. Students collaborate for 48 hours to engineer practical solutions across AI, cloud computing, web, mobile, and modern stacks.',
+    'HACKNOVA 2027 is a 2-day online innovation hackathon organized by AWS Student Builder Group, Chandigarh University, Uttar Pradesh, Lucknow Campus. Students collaborate for 48 hours to engineer practical solutions across AI, cloud computing, web, mobile, and modern stacks.',
     'Teams of two or three (cross-college teams welcome) submit one complete project in Round 01 — presentation deck, GitHub repository, and working prototype — to compete for a live Final Round presentation on Google Meet.',
   ],
 } as const;
@@ -281,7 +281,7 @@ export const IC27_HOW_IT_WORKS = [
 export const IC27_AWS_BUILD_SECTION = {
   title: 'BUILD WITH AWS',
   paragraphs: [
-    'At BUILD FOR TOMORROW, we encourage participants to explore the AWS ecosystem and integrate cloud technologies into their innovative solutions.',
+    'At HACKNOVA 2027, we encourage participants to explore the AWS ecosystem and integrate cloud technologies into their innovative solutions.',
     'Every participating team must incorporate at least one AWS service into its project and demonstrate how that service contributes to the proposed solution.',
     'Choose the AWS services that best match your project\'s requirements. Focus on practical implementation, creativity and meaningful use of cloud technology.',
   ],
@@ -407,7 +407,7 @@ export const IC27_FAQS = [
       'Yes. Every participating team must genuinely integrate at least ONE AWS service into its project functionality, architecture, hosting, data processing, or security. Simply mentioning AWS in the PPT or README does not qualify. AWS Free Tier and eligible student learning resources are encouraged; never share AWS credentials or secret keys.',
   },
   {
-    question: 'What are the rewards and certificates for BUILD FOR TOMORROW?',
+    question: 'What are the rewards and certificates for HACKNOVA 2027?',
     answer:
       'Rewards are worth approximately ₹28,000. Winning teams receive rewards and winner certificates, and eligible participants completing hackathon requirements receive participation certificates.',
   },
