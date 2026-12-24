@@ -53,6 +53,14 @@ export async function POST(request: Request) {
       { status: 400 }
     );
   }
+  // Early pre-allocation size guard so oversized files are rejected before reading into RAM
+  const HARD_MAX_PPT_BYTES = 50 * 1024 * 1024;
+  if (file.size <= 0 || file.size > HARD_MAX_PPT_BYTES) {
+    return NextResponse.json(
+      { error: 'Presentation file is empty or exceeds the maximum allowed upload size.' },
+      { status: 400 }
+    );
+  }
 
   const notesVal = formData.get('notes');
   const projectTitleVal = formData.get('projectTitle');
@@ -97,17 +105,27 @@ export async function POST(request: Request) {
   }
 
   try {
-    const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    const hasArch = awsArchEntry instanceof File && awsArchEntry.size > 0;
+    const hasEv = awsEvEntry instanceof File && awsEvEntry.size > 0;
+    const MAX_AUX_BYTES = 10 * 1024 * 1024;
+    if (hasArch && awsArchEntry.size > MAX_AUX_BYTES) {
+      return NextResponse.json({ error: 'Architecture diagram file exceeds the 10 MB limit.' }, { status: 400 });
+    }
+    if (hasEv && awsEvEntry.size > MAX_AUX_BYTES) {
+      return NextResponse.json({ error: 'Evidence file exceeds the 10 MB limit.' }, { status: 400 });
+    }
 
+    // Read validated multipart buffers concurrently instead of sequentially
+    const [arrayBuffer, archBuf, evBuf] = await Promise.all([
+      file.arrayBuffer(),
+      hasArch ? awsArchEntry.arrayBuffer() : Promise.resolve(null),
+      hasEv ? awsEvEntry.arrayBuffer() : Promise.resolve(null),
+    ]);
+    const buffer = Buffer.from(arrayBuffer);
     const awsArchitectureFile =
-      awsArchEntry instanceof File && awsArchEntry.size > 0
-        ? { fileName: awsArchEntry.name, buffer: Buffer.from(await awsArchEntry.arrayBuffer()) }
-        : null;
+      hasArch && archBuf ? { fileName: awsArchEntry.name, buffer: Buffer.from(archBuf) } : null;
     const awsEvidenceFile =
-      awsEvEntry instanceof File && awsEvEntry.size > 0
-        ? { fileName: awsEvEntry.name, buffer: Buffer.from(await awsEvEntry.arrayBuffer()) }
-        : null;
+      hasEv && evBuf ? { fileName: awsEvEntry.name, buffer: Buffer.from(evBuf) } : null;
 
     const result = await submitRound1Presentation({
       registrationId,
@@ -146,6 +164,9 @@ export async function POST(request: Request) {
         { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
       );
     }
+    const e = err as { code?: string; message?: string };
+    const safeMsg = String(e?.message || err).replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]').slice(0, 200);
+    console.error('[IC27] POST /ppt/submit failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to upload presentation right now.' },
       { status: 500, headers: { 'Cache-Control': 'no-store' } }

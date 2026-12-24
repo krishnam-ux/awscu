@@ -7,7 +7,7 @@ import {
 } from '@/lib/adminAuth';
 import { getIc27DatabaseStatus, innovationChallengeDb } from '@/lib/innovationChallengeDb';
 import {
-  computeAdminAnalytics,
+  computeAdminAnalyticsFromData,
   dispatchTeamNotificationEmail,
   logAudit,
   publishWinnersAndResults,
@@ -68,15 +68,16 @@ export async function GET(request: Request) {
     const round1Filter = (url.searchParams.get('round1') || '').trim().toUpperCase();
     const round2Filter = (url.searchParams.get('round2') || '').trim().toUpperCase();
 
-    const [allRegs, summary, settings, auditLogs, payments, submissions, coupons] = await Promise.all([
+    // Single read per table (eliminates duplicate full-table scans of registrations, participants, and payments)
+    const [allRegs, settings, auditLogs, payments, submissions, coupons] = await Promise.all([
       innovationChallengeDb.listRegistrations(),
-      computeAdminAnalytics(),
       innovationChallengeDb.getSettings(),
       innovationChallengeDb.listAuditLogs({ limit: 250 }),
       innovationChallengeDb.listAllPayments(),
       innovationChallengeDb.listRound1SubmissionsMeta(),
       innovationChallengeDb.listCoupons(),
     ]);
+    const summary = computeAdminAnalyticsFromData(allRegs, payments);
 
     const submissionByReg = new Map(submissions.map((s) => [s.registrationId, s]));
 

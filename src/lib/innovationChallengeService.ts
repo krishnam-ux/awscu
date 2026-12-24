@@ -638,10 +638,14 @@ export async function saveRegistrationDraft(
     }
   }
 
-  const dupTeam = await innovationChallengeDb.findActiveDuplicateTeamName(
-    teamNameNormalized,
-    existing?.id || ''
-  );
+  // Run indexed duplicate checks in parallel (no full-table scans)
+  const [dupTeam, dupEmails] = await Promise.all([
+    innovationChallengeDb.findActiveDuplicateTeamName(teamNameNormalized, existing?.id || ''),
+    innovationChallengeDb.findActiveDuplicateEmails(
+      normalizedParticipants.map((p) => p.email),
+      existing?.id || ''
+    ),
+  ]);
   if (dupTeam) {
     throw new ServiceError(
       'This team name is already registered. Please choose a different team name.',
@@ -649,11 +653,6 @@ export async function saveRegistrationDraft(
       'DUPLICATE_TEAM_NAME'
     );
   }
-
-  const dupEmails = await innovationChallengeDb.findActiveDuplicateEmails(
-    normalizedParticipants.map((p) => p.email),
-    existing?.id || ''
-  );
   if (dupEmails.length > 0) {
     throw new ServiceError(
       `One or more email addresses are already registered with another team (${dupEmails[0].email}).`,
@@ -1164,11 +1163,14 @@ async function finalizeRegistrationInternal(params: {
     );
   }
 
-  // Re-verify uniqueness across active teams
-  const dupTeam = await innovationChallengeDb.findActiveDuplicateTeamName(
-    reg.teamNameNormalized,
-    reg.id
-  );
+  // Re-verify uniqueness across active teams in parallel (indexed queries)
+  const [dupTeam, dupEmails] = await Promise.all([
+    innovationChallengeDb.findActiveDuplicateTeamName(reg.teamNameNormalized, reg.id),
+    innovationChallengeDb.findActiveDuplicateEmails(
+      reg.participants.map((p) => p.email),
+      reg.id
+    ),
+  ]);
   if (dupTeam) {
     reg.duplicateFlag = true;
     reg.duplicateFlagReason = `Duplicate team name matches ${dupTeam.registrationCode || dupTeam.id}`;
@@ -1179,11 +1181,6 @@ async function finalizeRegistrationInternal(params: {
       'DUPLICATE_TEAM_NAME'
     );
   }
-
-  const dupEmails = await innovationChallengeDb.findActiveDuplicateEmails(
-    reg.participants.map((p) => p.email),
-    reg.id
-  );
   if (dupEmails.length > 0) {
     reg.duplicateFlag = true;
     reg.duplicateFlagReason = `Duplicate email ${dupEmails[0].email} matches ${dupEmails[0].registrationCode || dupEmails[0].teamName}`;
@@ -1913,11 +1910,10 @@ export async function processRazorpayWebhook(
   return { ok: true, handled: false, status: 'UNHANDLED_EVENT' };
 }
 
-export async function computeAdminAnalytics(): Promise<AdminRegistrationSummary> {
-  const [regs, payments] = await Promise.all([
-    innovationChallengeDb.listRegistrations(),
-    innovationChallengeDb.listAllPayments(),
-  ]);
+export function computeAdminAnalyticsFromData(
+  regs: InnovationRegistration[],
+  payments: PaymentTransactionRecord[]
+): AdminRegistrationSummary {
 
   const themeCounts = new Map<ChallengeThemeId, number>();
   for (const t of IC27_CHALLENGE_THEMES) {
@@ -1985,6 +1981,14 @@ export async function computeAdminAnalytics(): Promise<AdminRegistrationSummary>
     emailsSent,
     emailsFailed,
   };
+}
+
+export async function computeAdminAnalytics(): Promise<AdminRegistrationSummary> {
+  const [regs, payments] = await Promise.all([
+    innovationChallengeDb.listRegistrations(),
+    innovationChallengeDb.listAllPayments(),
+  ]);
+  return computeAdminAnalyticsFromData(regs, payments);
 }
 
 const ALLOWED_PPT_EXTENSIONS: Record<string, string> = {

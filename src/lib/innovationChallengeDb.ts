@@ -62,6 +62,14 @@ interface MemoryStore {
 let memoryModeEnabled = process.env.IC27_STORAGE_MODE === 'memory';
 let memoryStore: MemoryStore = createEmptyMemoryStore();
 
+// Short-TTL in-memory cache for non-sensitive settings (invalidated immediately on updateSettings)
+const SETTINGS_CACHE_TTL_MS = 15_000;
+let settingsCache: { value: InnovationChallengeSettings; expiresAt: number } | null = null;
+
+function invalidateSettingsCache(): void {
+  settingsCache = null;
+}
+
 function defaultCoupons(): CouponRecord[] {
   return [
     {
@@ -112,12 +120,14 @@ function createEmptyMemoryStore(): MemoryStore {
 
 export function setInnovationChallengeMemoryMode(enabled: boolean): void {
   memoryModeEnabled = enabled;
+  invalidateSettingsCache();
   if (enabled) {
     memoryStore = createEmptyMemoryStore();
   }
 }
 
 export function resetInnovationChallengeMemoryStore(): void {
+  invalidateSettingsCache();
   memoryStore = createEmptyMemoryStore();
 }
 
@@ -919,16 +929,20 @@ export const innovationChallengeDb = {
     });
   },
 
-  async getSettings(): Promise<InnovationChallengeSettings> {
+  async getSettings(options?: { bypassCache?: boolean }): Promise<InnovationChallengeSettings> {
     if (memoryModeEnabled) {
       return clone(memoryStore.settings);
+    }
+    if (!options?.bypassCache && settingsCache && Date.now() < settingsCache.expiresAt) {
+      return clone(settingsCache.value);
     }
     if (shouldUsePostgres()) {
       const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_settings WHERE id = 'default' LIMIT 1`;
+      let resolved: InnovationChallengeSettings;
       if (rows.length > 0) {
         const d = defaultSettings();
-        return {
+        resolved = {
           registrationOpen: Boolean(rows[0].registration_open),
           pptSubmissionsOpen:
             rows[0].ppt_submissions_open === undefined ? d.pptSubmissionsOpen : Boolean(rows[0].ppt_submissions_open),
@@ -951,8 +965,11 @@ export const innovationChallengeDb = {
           updatedAt: toIso(rows[0].updated_at),
           updatedBy: String(rows[0].updated_by || 'SYSTEM'),
         };
+      } else {
+        resolved = defaultSettings();
       }
-      return defaultSettings();
+      settingsCache = { value: clone(resolved), expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
+      return resolved;
     }
     const stored = await readJsonFile<Partial<InnovationChallengeSettings>>(FILES.settings, {});
     const d = defaultSettings();
@@ -1072,11 +1089,13 @@ export const innovationChallengeDb = {
           updated_at = EXCLUDED.updated_at,
           updated_by = EXCLUDED.updated_by
       `;
+      settingsCache = { value: clone(next), expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
       return next;
     }
     await withCollectionLock(FILES.settings, async () => {
       await writeJsonFile(FILES.settings, next);
     });
+    invalidateSettingsCache();
     return next;
   },
 
@@ -1501,23 +1520,79 @@ export const innovationChallengeDb = {
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   },
 
-  async findActiveDuplicateTeamName(teamNameNormalized: string, excludeId: string): Promise<InnovationRegistration | null> {
-    const all = await this.listRegistrations();
-    return (
-      all.find(
+  async findActiveDuplicateTeamName(teamNameNormalized: string, excludeId: string): Promise<{ id: string; registrationCode: string | null; teamName: string } | null> {
+    if (memoryModeEnabled) {
+      const hit = memoryStore.registrations.find(
         (r) =>
           r.id !== excludeId &&
           r.teamNameNormalized === teamNameNormalized &&
           ACTIVE_TEAM_STATUSES.has(r.status)
-      ) || null
+      );
+      return hit ? { id: hit.id, registrationCode: hit.registrationCode, teamName: hit.teamName } : null;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT id, registration_code, team_name
+        FROM ic27_registrations
+        WHERE team_name_normalized = ${teamNameNormalized}
+          AND id <> ${excludeId}
+          AND status IN ('PAYMENT_PENDING', 'CONFIRMED', 'WAITLISTED')
+        LIMIT 1
+      `;
+      if (rows.length === 0) return null;
+      return {
+        id: String(rows[0].id),
+        registrationCode: rows[0].registration_code ? String(rows[0].registration_code) : null,
+        teamName: String(rows[0].team_name),
+      };
+    }
+    const all = await this.listRegistrations();
+    const hit = all.find(
+      (r) =>
+        r.id !== excludeId &&
+        r.teamNameNormalized === teamNameNormalized &&
+        ACTIVE_TEAM_STATUSES.has(r.status)
     );
+    return hit ? { id: hit.id, registrationCode: hit.registrationCode, teamName: hit.teamName } : null;
   },
 
   async findActiveDuplicateEmails(
     emails: string[],
     excludeId: string
   ): Promise<Array<{ email: string; registrationCode: string | null; teamName: string }>> {
-    const normalizedSet = new Set(emails.map((e) => e.trim().toLowerCase()));
+    const normalizedList = Array.from(new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean)));
+    if (normalizedList.length === 0) return [];
+    if (memoryModeEnabled) {
+      const normalizedSet = new Set(normalizedList);
+      const hits: Array<{ email: string; registrationCode: string | null; teamName: string }> = [];
+      for (const r of memoryStore.registrations) {
+        if (r.id === excludeId || !ACTIVE_TEAM_STATUSES.has(r.status)) continue;
+        for (const p of r.participants) {
+          if (normalizedSet.has(p.email.toLowerCase())) {
+            hits.push({ email: p.email, registrationCode: r.registrationCode, teamName: r.teamName });
+          }
+        }
+      }
+      return hits;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT p.email, r.registration_code, r.team_name
+        FROM ic27_participants p
+        INNER JOIN ic27_registrations r ON r.id = p.registration_id
+        WHERE LOWER(p.email) = ANY(${normalizedList}::text[])
+          AND r.id <> ${excludeId}
+          AND r.status IN ('PAYMENT_PENDING', 'CONFIRMED', 'WAITLISTED')
+      `;
+      return rows.map((row: Record<string, unknown>) => ({
+        email: String(row.email),
+        registrationCode: row.registration_code ? String(row.registration_code) : null,
+        teamName: String(row.team_name),
+      }));
+    }
+    const normalizedSet = new Set(normalizedList);
     const all = await this.listRegistrations();
     const hits: Array<{ email: string; registrationCode: string | null; teamName: string }> = [];
     for (const r of all) {

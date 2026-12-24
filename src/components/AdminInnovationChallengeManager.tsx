@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { IC27_CHALLENGE_THEMES, getThemeById } from '@/lib/innovationChallengeConfig';
 import type {
   AdminRegistrationSummary,
@@ -143,6 +143,9 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   const [notice, setNotice] = useState<string | null>(null);
   const [autoSync, setAutoSync] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const settingsLoadedRef = useRef(false);
+  const saveInFlightRef = useRef(false);
+  const pollInFlightRef = useRef(false);
 
   const [registrations, setRegistrations] = useState<AdminRegistrationRow[]>([]);
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
@@ -229,11 +232,16 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
 
   const fetchAdminSnapshot = useCallback(
     async (silent: boolean) => {
-      if (!silent) setLoading(true);
+      if (silent && pollInFlightRef.current) return;
+      if (silent) pollInFlightRef.current = true;
+      else setLoading(true);
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
       try {
         const res = await fetch(`/api/admin/innovation-challenge-2027?${buildQueryString()}`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
+          signal: controller.signal,
         });
         const data = await res.json();
         if (!res.ok) {
@@ -248,15 +256,19 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
         setAuditLogs(data.auditLogs || []);
         setInternalConfig(data.internalConfig || null);
         setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-        if (data.settings && !silent) applySettingsToDrafts(data.settings);
-        else if (data.settings && !settings) applySettingsToDrafts(data.settings);
+        if (data.settings && (!silent || !settingsLoadedRef.current)) {
+          settingsLoadedRef.current = true;
+          applySettingsToDrafts(data.settings);
+        }
       } catch {
         if (!silent) setError('Network error loading HACKNOVA 2027 records.');
       } finally {
-        if (!silent) setLoading(false);
+        window.clearTimeout(timeoutId);
+        if (silent) pollInFlightRef.current = false;
+        else setLoading(false);
       }
     },
-    [token, buildQueryString, applySettingsToDrafts, settings]
+    [token, buildQueryString, applySettingsToDrafts]
   );
 
   const loadData = useCallback(async () => {
@@ -330,6 +342,8 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
 
   async function handleSaveCoupon(e: React.FormEvent) {
     e.preventDefault();
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
@@ -351,16 +365,27 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
         setError(data.error || 'Failed to save coupon.');
         return;
       }
+      if (data.coupon) {
+        setCoupons((prev) => {
+          const exists = prev.some((c) => c.code === data.coupon.code);
+          return exists
+            ? prev.map((c) => (c.code === data.coupon.code ? data.coupon : c))
+            : [...prev, data.coupon].sort((a, b) => a.code.localeCompare(b.code));
+        });
+      }
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setNotice(`Coupon ${data.coupon?.code || couponCodeDraft} saved.`);
-      await loadData();
     } catch {
       setError('Network error saving coupon.');
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
 
   async function handleToggleCoupon(c: CouponRecord) {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -376,14 +401,20 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           description: c.description,
         }),
       });
+      const data = await res.json();
       if (!res.ok) {
-        const data = await res.json();
         setError(data.error || 'Failed to update coupon.');
         return;
       }
+      if (data.coupon) {
+        setCoupons((prev) => prev.map((item) => (item.code === data.coupon.code ? data.coupon : item)));
+      }
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setNotice(`Coupon ${c.code} ${!c.active ? 'activated' : 'deactivated'}.`);
-      await loadData();
+    } catch {
+      setError('Network error updating coupon.');
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
@@ -553,40 +584,73 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   }
 
   async function handleSaveSettings() {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
     try {
-      const res = await fetch('/api/admin/innovation-challenge-2027', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          action: 'update_settings',
-          registrationOpen: regOpenDraft,
-          pptSubmissionsOpen: pptOpenDraft,
-          pptMaxFileSizeMb: Number(pptMaxMbDraft) || 15,
-          round2DateLabel: r2DateDraft,
-          round2DurationLabel: r2DurationDraft,
-          round2MeetUrl: r2MeetUrlDraft,
-          round2DetailsLabel: r2DetailsDraft,
-          rewardsSummary: rewardsSummaryDraft,
-          participationCertificatesEnabled: certsEnabledDraft,
-          schedulePhases: scheduleDraft,
-        }),
-      });
+      // Send only fields that changed relative to last confirmed settings (falls back to full set on initial save)
+      const payload: Record<string, unknown> = { action: 'update_settings' };
+      const s = settings;
+      if (!s || regOpenDraft !== Boolean(s.registrationOpen)) payload.registrationOpen = regOpenDraft;
+      if (!s || pptOpenDraft !== (s.pptSubmissionsOpen !== false)) payload.pptSubmissionsOpen = pptOpenDraft;
+      const nextMaxMb = Number(pptMaxMbDraft) || 15;
+      if (!s || nextMaxMb !== (s.pptMaxFileSizeMb || 15)) payload.pptMaxFileSizeMb = nextMaxMb;
+      if (!s || r2DateDraft !== (s.round2DateLabel || 'To be announced')) payload.round2DateLabel = r2DateDraft;
+      if (!s || r2DurationDraft !== (s.round2DurationLabel || 'To be announced')) payload.round2DurationLabel = r2DurationDraft;
+      if (!s || r2MeetUrlDraft !== (s.round2MeetUrl || '')) payload.round2MeetUrl = r2MeetUrlDraft;
+      if (!s || r2DetailsDraft !== (s.round2DetailsLabel || '')) payload.round2DetailsLabel = r2DetailsDraft;
+      if (!s || rewardsSummaryDraft !== (s.rewardsSummary || '')) payload.rewardsSummary = rewardsSummaryDraft;
+      if (!s || certsEnabledDraft !== (s.participationCertificatesEnabled !== false)) {
+        payload.participationCertificatesEnabled = certsEnabledDraft;
+      }
+      if (!s || JSON.stringify(scheduleDraft) !== JSON.stringify(s.schedulePhases || [])) {
+        payload.schedulePhases = scheduleDraft;
+      }
+
+      if (Object.keys(payload).length === 1) {
+        setNotice('No setting changes detected.');
+        return;
+      }
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+      let res: Response;
+      try {
+        res = await fetch('/api/admin/innovation-challenge-2027', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Failed to update settings.');
         return;
       }
-      setNotice('Event settings, Round 1 upload rules, and Round 2 schedule updated.');
-      await loadData();
-    } catch {
-      setError('Network error saving settings.');
+      // Update UI immediately from confirmed DB response (no redundant 7-table reload!)
+      if (data.settings) {
+        settingsLoadedRef.current = true;
+        applySettingsToDrafts(data.settings);
+      }
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setNotice('Event settings, Round 1 upload rules, and Round 2 schedule saved.');
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setError('Save request timed out. Your unsaved changes are preserved — please retry.');
+      } else {
+        setError('Network error saving settings. Your unsaved changes are preserved.');
+      }
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }

@@ -317,10 +317,16 @@ function Round1PptUploader({
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/innovation-challenge-2027/ppt/submit', true);
+    xhr.timeout = 60_000;
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
         setProgress(Math.round((ev.loaded / ev.total) * 100));
       }
+    };
+    xhr.ontimeout = () => {
+      setUploading(false);
+      setProgress(0);
+      setMsg({ type: 'err', text: 'Upload timed out. Check your connection and try again.' });
     };
     xhr.onerror = () => {
       setUploading(false);
@@ -846,11 +852,30 @@ export default function Ic27RegistrationClient() {
     const preselectedTheme = urlThemeParam ? resolveCanonicalThemeId(urlThemeParam) : null;
 
     let active = true;
-    Promise.all([
-      fetch('/api/innovation-challenge-2027/public-status', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
-      fetch('/api/innovation-challenge-2027/session', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
-    ])
-      .then(([statusData, sessionData]) => {
+    const fetchJsonWithTimeout = async (url: string, timeoutMs = 6000) => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const r = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        return r.ok ? await r.json() : null;
+      } catch {
+        return null;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
+    // Safety net: never leave the student stuck on "Loading registration session..."
+    const unblockTimer = window.setTimeout(() => {
+      if (active) {
+        setRegistrationOpen((prev) => (prev === null ? true : prev));
+        setLoadingSession(false);
+      }
+    }, 6500);
+
+    // Fetch public config and session independently so neither blocks the other
+    fetchJsonWithTimeout('/api/innovation-challenge-2027/public-status', 6000)
+      .then((statusData) => {
         if (!active) return;
         if (wantsPptHash) setViewMode('ppt');
         if (preselectedTheme) setThemeId(preselectedTheme);
@@ -861,9 +886,13 @@ export default function Ic27RegistrationClient() {
             setPptMaxFileSizeMb(statusData.pptMaxFileSizeMb);
           }
         } else {
-          setRegistrationOpen(true);
+          setRegistrationOpen((prev) => (prev === null ? true : prev));
         }
+      });
 
+    fetchJsonWithTimeout('/api/innovation-challenge-2027/session', 6000)
+      .then((sessionData) => {
+        if (!active) return;
         const s = sessionData?.session as PublicRegistrationSessionView | null;
         if (s) {
           hydrateFromSession(s);
@@ -897,14 +926,17 @@ export default function Ic27RegistrationClient() {
           }
         }
       })
-      .catch(() => {
-        if (active) setRegistrationOpen(true);
-      })
       .finally(() => {
-        if (active) setLoadingSession(false);
+        window.clearTimeout(unblockTimer);
+        if (active) {
+          setRegistrationOpen((prev) => (prev === null ? true : prev));
+          setLoadingSession(false);
+        }
       });
+
     return () => {
       active = false;
+      window.clearTimeout(unblockTimer);
     };
   }, []);
 
@@ -990,6 +1022,8 @@ export default function Ic27RegistrationClient() {
       return;
     }
     setSubmitting(true);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch('/api/innovation-challenge-2027/draft', {
         method: 'POST',
@@ -1004,6 +1038,7 @@ export default function Ic27RegistrationClient() {
           awsIntegrationAcknowledged: awsAck,
           participants: activeParticipants,
         }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1013,9 +1048,14 @@ export default function Ic27RegistrationClient() {
       hydrateFromSession(data.session);
       setStep(4);
       setOtpFeedback({});
-    } catch {
-      setErrorMsg('Network error while saving registration details. Please try again.');
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setErrorMsg('Request timed out while saving. Your entered details are preserved — please retry.');
+      } else {
+        setErrorMsg('Network error while saving registration details. Your entered details are preserved.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setSubmitting(false);
     }
   }
@@ -1434,10 +1474,26 @@ export default function Ic27RegistrationClient() {
               </div>
             )}
 
-            {/* Loading */}
+            {/* Loading Skeleton */}
             {viewMode === 'register' && loadingSession && (
-              <div className="py-16 text-center hn-mono text-xs uppercase tracking-[0.18em] text-[#5C574F]">
-                Loading registration session...
+              <div className="space-y-6 py-4" aria-busy="true" aria-label="Loading registration session">
+                <div className="grid grid-cols-5 gap-2 border-b border-[#0A0A0C]/10 pb-3">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <div key={n} className="h-4 bg-[#0A0A0C]/8 animate-pulse rounded" />
+                  ))}
+                </div>
+                <div className="space-y-3">
+                  <div className="h-8 w-64 bg-[#0A0A0C]/8 animate-pulse rounded" />
+                  <div className="h-4 w-96 max-w-full bg-[#0A0A0C]/6 animate-pulse rounded" />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {[1, 2, 3, 4].map((n) => (
+                    <div key={n} className="h-12 bg-[#0A0A0C]/6 animate-pulse rounded" />
+                  ))}
+                </div>
+                <div className="hn-mono text-[10px] uppercase tracking-[0.16em] text-[#5C574F]">
+                  Checking active session...
+                </div>
               </div>
             )}
 

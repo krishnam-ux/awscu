@@ -27,7 +27,7 @@ export async function GET() {
         standardFeeInr: IC27_EVENT_META.standardFeeInr,
         schedulePhases: settings.schedulePhases,
       },
-      { headers: { 'Cache-Control': 'no-store' } }
+      { headers: { 'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=60' } }
     );
   } catch (err) {
     const e = err as { code?: string; message?: string };
