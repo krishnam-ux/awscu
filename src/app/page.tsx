@@ -111,7 +111,6 @@ export default async function Home() {
 
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono text-[#F2EEE6]/80 pt-1">
                 <span>Fee: <strong className="text-white">₹200 / team</strong></span>
-                <span className="text-[#E8491D]">Coupon BUILD50 → ₹150 / team</span>
                 <span>Rewards ≈ <strong className="text-white">₹28,000</strong></span>
               </div>
             </div>

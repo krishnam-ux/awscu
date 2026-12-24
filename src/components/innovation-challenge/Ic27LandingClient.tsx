@@ -25,7 +25,7 @@ const TICKER_ITEMS = [
   'INNOVATE. BUILD. PRESENT. INSPIRE.',
   'TEAMS OF 2–3 · CROSS-COLLEGE ALLOWED',
   '06 FINAL THEMES',
-  'FEE ₹200 / TEAM · USE BUILD50 → ₹150',
+  'FEE ₹200 / TEAM',
   'ROUND 01 — INITIAL EVALUATION',
   'ROUND 02 — GOOGLE MEET FINALS',
   'REWARDS ≈ ₹28,000',
@@ -241,17 +241,16 @@ export default function Ic27LandingClient() {
 
         {/* Bottom Architectural Fact Strip */}
         <div className="border-t border-[#F2EEE6]/14 bg-[#0D0D10]">
-          <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 grid grid-cols-2 md:grid-cols-5 divide-x divide-[#F2EEE6]/10">
+          <div className="max-w-[1440px] mx-auto px-5 sm:px-8 lg:px-12 grid grid-cols-2 md:grid-cols-4 divide-x divide-[#F2EEE6]/10">
             {[
               { k: 'Duration', v: '48 Hours (2 Days)' },
               { k: 'Format', v: 'Online Hackathon' },
               { k: 'Team Size', v: '2–3 Members' },
               { k: 'Standard Fee', v: '₹200 / Team', accent: true },
-              { k: 'Coupon BUILD50', v: '−₹50 → ₹150 / Team', accent: true },
             ].map((fact, idx) => (
               <div
                 key={fact.k}
-                className={`py-4 px-3 sm:px-5 ${idx === 4 ? 'col-span-2 md:col-span-1 border-t md:border-t-0 border-[#F2EEE6]/10' : ''} ${idx === 2 || idx === 3 ? 'border-t md:border-t-0 border-[#F2EEE6]/10' : ''}`}
+                className={`py-4 px-3 sm:px-5 ${idx === 2 || idx === 3 ? 'border-t md:border-t-0 border-[#F2EEE6]/10' : ''}`}
               >
                 <div className="hn-mono text-[10px] uppercase tracking-[0.18em] text-[#9C978D]">
                   {fact.k}
@@ -699,11 +698,6 @@ export default function Ic27LandingClient() {
                 </div>
                 <div className="hn-display font-bold text-4xl tracking-[-0.03em] text-[#0A0A0C]">
                   ₹200 <span className="text-base font-normal text-[#5C574F]">/ team</span>
-                </div>
-                <div className="inline-flex items-center gap-2 border border-[#E8491D] bg-[#E8491D]/10 px-3 py-1.5 hn-mono text-xs text-[#0A0A0C]">
-                  <span>Coupon <strong className="text-[#E8491D]">BUILD50</strong></span>
-                  <span>&middot;</span>
-                  <span>₹50 off &rarr; <strong>₹150 / team</strong></span>
                 </div>
                 <p className="text-xs text-[#5C574F] pt-1">
                   Applies once per team whether you register 2 or 3 members. Never charged per participant.

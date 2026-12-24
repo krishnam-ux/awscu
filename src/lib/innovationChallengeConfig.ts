@@ -23,11 +23,8 @@ export const IC27_EVENT_META = {
   teamSizeLabel: 'Teams of 2–3',
   audienceLabel: 'All Colleges & Cross-College',
   standardFeeInr: 200,
-  defaultCouponCode: 'BUILD50',
-  defaultCouponDiscountInr: 50,
-  discountedFeeInr: 150,
   registrationFeeLabel: '₹200 / Team',
-  registrationFeeNote: 'Standard fee: ₹200 per team (use BUILD50 for ₹50 off → ₹150 per team)',
+  registrationFeeNote: 'Standard fee: ₹200 per team',
   prizeHeadline: 'REWARDS WORTH APPROXIMATELY ₹28,000',
   prizeSubline: 'Winning teams receive rewards & winner certificates. Eligible participants receive participation certificates.',
   minTeamSize: 2,
@@ -387,9 +384,9 @@ export const IC27_FAQS = [
       'Yes. Both members of a 2-member team — or all three members of a 3-member team — must independently verify their email using a unique 6-digit OTP before finalizing registration.',
   },
   {
-    question: 'What is the registration fee and coupon code?',
+    question: 'What is the registration fee?',
     answer:
-      'The standard registration fee is ₹200 per team (whether you have 2 or 3 members — never per participant). Apply coupon code BUILD50 at checkout for a flat ₹50 team discount, reducing your total to ₹150 per team.',
+      'The standard registration fee is ₹200 per team (whether you have 2 or 3 members — never per participant). If you have an applicable coupon code, you can enter it at checkout.',
   },
   {
     question: 'Are cross-college teams allowed?',

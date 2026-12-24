@@ -2175,7 +2175,7 @@ export default function Ic27RegistrationClient() {
                         Choose Team Size
                       </h1>
                       <p className="text-sm text-[#5C574F] mt-2">
-                        Register with either 2 or 3 participants. Standard fee is <strong className="text-[#0A0A0C]">₹200 per team</strong> (use <strong className="text-[#E8491D]">BUILD50</strong> for ₹50 off &rarr; ₹150 per team), regardless of team size.
+                        Register with either 2 or 3 participants. Standard fee is <strong className="text-[#0A0A0C]">₹200 per team</strong>, regardless of team size.
                       </p>
                     </div>
 
@@ -2604,7 +2604,7 @@ export default function Ic27RegistrationClient() {
                               Team Fee &amp; Coupon
                             </div>
                             <div className="text-xs text-[#5C574F] mt-0.5">
-                              Flat per-team pricing ({session.teamSize} members). Apply <strong>BUILD50</strong> for ₹50 off.
+                              Flat per-team pricing ({session.teamSize} members). Have a coupon code? Apply it below.
                             </div>
                           </div>
                           {feeSummary.couponCode && (
@@ -2624,7 +2624,7 @@ export default function Ic27RegistrationClient() {
                             id="ic27-coupon-code"
                             type="text"
                             className="hn-input-light hn-mono uppercase flex-1"
-                            placeholder="Enter coupon code (e.g. BUILD50)"
+                            placeholder="Enter coupon code"
                             maxLength={40}
                             value={couponInput}
                             onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
