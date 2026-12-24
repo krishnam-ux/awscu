@@ -67,12 +67,19 @@ export async function GET(request: Request) {
     const teamSizeFilter = (url.searchParams.get('teamSize') || '').trim();
     const round1Filter = (url.searchParams.get('round1') || '').trim().toUpperCase();
     const round2Filter = (url.searchParams.get('round2') || '').trim().toUpperCase();
+    const includeAudit = url.searchParams.get('includeAudit') !== '0';
+    const auditLimitRaw = Number(url.searchParams.get('auditLimit') || 60);
+    const auditLimit = Number.isFinite(auditLimitRaw) ? Math.min(Math.max(Math.round(auditLimitRaw), 1), 250) : 60;
+    const pageRaw = Number(url.searchParams.get('page') || 1);
+    const pageSizeRaw = Number(url.searchParams.get('pageSize') || 50);
+    const pageSize = Number.isFinite(pageSizeRaw) ? Math.min(Math.max(Math.round(pageSizeRaw), 10), 200) : 50;
+    const requestedPage = Number.isFinite(pageRaw) ? Math.max(Math.round(pageRaw), 1) : 1;
 
-    // Single read per table (eliminates duplicate full-table scans of registrations, participants, and payments)
+    // Single parallel read per table (eliminates duplicate scans & skips audit fetch when unnecessary)
     const [allRegs, settings, auditLogs, payments, submissions, coupons] = await Promise.all([
       innovationChallengeDb.listRegistrations(),
       innovationChallengeDb.getSettings(),
-      innovationChallengeDb.listAuditLogs({ limit: 250 }),
+      includeAudit ? innovationChallengeDb.listAuditLogs({ limit: auditLimit }) : Promise.resolve([]),
       innovationChallengeDb.listAllPayments(),
       innovationChallengeDb.listRound1SubmissionsMeta(),
       innovationChallengeDb.listCoupons(),
@@ -124,8 +131,14 @@ export async function GET(request: Request) {
     const s3Cfg = getAwsS3Config();
     const sesCfg = getAwsSesStatus();
 
+    const totalFiltered = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+    const page = Math.min(requestedPage, totalPages);
+    const startIdx = (page - 1) * pageSize;
+    const pagedFiltered = filtered.slice(startIdx, startIdx + pageSize);
+
     // Strip sessionTokenHash even from admin responses for defense-in-depth
-    const safeRegistrations = filtered.map((reg) => {
+    const safeRegistrations = pagedFiltered.map((reg) => {
       const rest = { ...reg };
       delete (rest as Partial<typeof reg>).sessionTokenHash;
       return {
@@ -140,6 +153,12 @@ export async function GET(request: Request) {
         success: true,
         summary,
         registrations: safeRegistrations,
+        pagination: {
+          page,
+          pageSize,
+          totalFiltered,
+          totalPages,
+        },
         coupons,
         settings,
         auditLogs,

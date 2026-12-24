@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { IC27_CHALLENGE_THEMES, getThemeById } from '@/lib/innovationChallengeConfig';
 import type {
   AdminRegistrationSummary,
@@ -146,8 +146,16 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   const settingsLoadedRef = useRef(false);
   const saveInFlightRef = useRef(false);
   const pollInFlightRef = useRef(false);
+  const activeRequestRef = useRef<AbortController | null>(null);
+  const [hasLoaded, setHasLoaded] = useState(false);
 
   const [registrations, setRegistrations] = useState<AdminRegistrationRow[]>([]);
+  const [pagination, setPagination] = useState<{
+    page: number;
+    pageSize: number;
+    totalFiltered: number;
+    totalPages: number;
+  }>({ page: 1, pageSize: 50, totalFiltered: 0, totalPages: 1 });
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
   const [awsStatus, setAwsStatus] = useState<AwsIntegrationStatus | null>(null);
   const [summary, setSummary] = useState<AdminRegistrationSummary | null>(null);
@@ -165,6 +173,9 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   const [resultsPublishedDraft, setResultsPublishedDraft] = useState(false);
 
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [themeFilter, setThemeFilter] = useState('all');
   const [teamSizeFilter, setTeamSizeFilter] = useState('ALL');
@@ -219,26 +230,88 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
     setWinnerSelection(map);
   }, []);
 
-  const buildQueryString = useCallback(() => {
+  // Debounce search input so typing does not fire a DB request on every keystroke
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
+  const needAudit = subTab === 'audit';
+  const needLeaderboardAll = subTab === 'leaderboard';
+
+  const queryString = useMemo(() => {
     const params = new URLSearchParams();
-    if (search.trim()) params.set('search', search.trim());
+    if (debouncedSearch) params.set('search', debouncedSearch);
     if (statusFilter !== 'ALL') params.set('status', statusFilter);
     if (themeFilter !== 'all') params.set('theme', themeFilter);
     if (teamSizeFilter !== 'ALL') params.set('teamSize', teamSizeFilter);
     if (round1Filter !== 'ALL') params.set('round1', round1Filter);
     if (round2Filter !== 'ALL') params.set('round2', round2Filter);
+    if (needAudit) {
+      params.set('includeAudit', '1');
+      params.set('auditLimit', '250');
+    } else {
+      params.set('includeAudit', '0');
+    }
+    params.set('page', String(needLeaderboardAll ? 1 : page));
+    params.set('pageSize', String(needLeaderboardAll ? 200 : pageSize));
     return params.toString();
-  }, [search, statusFilter, themeFilter, teamSizeFilter, round1Filter, round2Filter]);
+  }, [debouncedSearch, statusFilter, themeFilter, teamSizeFilter, round1Filter, round2Filter, page, pageSize, needAudit, needLeaderboardAll]);
+
+  const applySnapshot = useCallback(
+    (data: Record<string, unknown>, silent: boolean) => {
+      setError(null);
+      setRegistrations((data.registrations as AdminRegistrationRow[]) || []);
+      if (data.pagination && typeof data.pagination === 'object') {
+        const p = data.pagination as { page: number; pageSize: number; totalFiltered: number; totalPages: number };
+        setPagination(p);
+      }
+      setCoupons((data.coupons as CouponRecord[]) || []);
+      setAwsStatus((data.awsIntegrationStatus as AwsIntegrationStatus) || null);
+      setSummary((data.summary as AdminRegistrationSummary) || null);
+      if (needAudit || Array.isArray(data.auditLogs)) {
+        const nextLogs = (data.auditLogs as RegistrationAuditLog[]) || [];
+        if (needAudit || nextLogs.length > 0) setAuditLogs(nextLogs);
+      }
+      setInternalConfig((data.internalConfig as InternalConfigView) || null);
+      setHasLoaded(true);
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      if (data.settings && (!silent || !settingsLoadedRef.current)) {
+        settingsLoadedRef.current = true;
+        applySettingsToDrafts(data.settings as InnovationChallengeSettings);
+      }
+    },
+    [needAudit, applySettingsToDrafts]
+  );
 
   const fetchAdminSnapshot = useCallback(
     async (silent: boolean) => {
-      if (silent && pollInFlightRef.current) return;
-      if (silent) pollInFlightRef.current = true;
-      else setLoading(true);
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+      if (silent && (pollInFlightRef.current || activeRequestRef.current)) return;
+
+      let controller: AbortController;
+      let timedOut = false;
+
+      if (silent) {
+        pollInFlightRef.current = true;
+        controller = new AbortController();
+      } else {
+        // Cancel any superseded non-silent request to prevent pool pile-ups and stale overwrites
+        if (activeRequestRef.current) activeRequestRef.current.abort();
+        controller = new AbortController();
+        activeRequestRef.current = controller;
+        setLoading(true);
+      }
+
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 15_000);
+
       try {
-        const res = await fetch(`/api/admin/innovation-challenge-2027?${buildQueryString()}`, {
+        const res = await fetch(`/api/admin/innovation-challenge-2027?${queryString}`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
           signal: controller.signal,
@@ -248,27 +321,29 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           if (!silent) setError(data.error || 'Failed to load HACKNOVA 2027 data.');
           return;
         }
-        setError(null);
-        setRegistrations(data.registrations || []);
-        setCoupons(data.coupons || []);
-        setAwsStatus(data.awsIntegrationStatus || null);
-        setSummary(data.summary || null);
-        setAuditLogs(data.auditLogs || []);
-        setInternalConfig(data.internalConfig || null);
-        setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-        if (data.settings && (!silent || !settingsLoadedRef.current)) {
-          settingsLoadedRef.current = true;
-          applySettingsToDrafts(data.settings);
+        applySnapshot(data, silent);
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' && !timedOut) {
+          return;
         }
-      } catch {
-        if (!silent) setError('Network error loading HACKNOVA 2027 records.');
+        if (!silent) {
+          setError(
+            timedOut
+              ? 'Loading HACKNOVA 2027 records timed out. Please retry.'
+              : 'Network error loading HACKNOVA 2027 records.'
+          );
+        }
       } finally {
         window.clearTimeout(timeoutId);
-        if (silent) pollInFlightRef.current = false;
-        else setLoading(false);
+        if (silent) {
+          pollInFlightRef.current = false;
+        } else if (activeRequestRef.current === controller) {
+          activeRequestRef.current = null;
+          setLoading(false);
+        }
       }
     },
-    [token, buildQueryString, applySettingsToDrafts]
+    [token, queryString, applySnapshot]
   );
 
   const loadData = useCallback(async () => {
@@ -277,39 +352,51 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   }, [fetchAdminSnapshot]);
 
   useEffect(() => {
-    let active = true;
-    fetch(`/api/admin/innovation-challenge-2027?${buildQueryString()}`, {
+    if (activeRequestRef.current) activeRequestRef.current.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15_000);
+
+    fetch(`/api/admin/innovation-challenge-2027?${queryString}`, {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
+      signal: controller.signal,
     })
       .then(async (res) => ({ ok: res.ok, data: await res.json() }))
       .then(({ ok, data }) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         if (!ok) {
           setError(data.error || 'Failed to load HACKNOVA 2027 data.');
           return;
         }
-        setError(null);
-        setRegistrations(data.registrations || []);
-        setCoupons(data.coupons || []);
-        setAwsStatus(data.awsIntegrationStatus || null);
-        setSummary(data.summary || null);
-        setAuditLogs(data.auditLogs || []);
-        setInternalConfig(data.internalConfig || null);
-        setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-        if (data.settings) applySettingsToDrafts(data.settings);
+        applySnapshot(data, false);
       })
-      .catch(() => {
-        if (active) setError('Network error loading HACKNOVA 2027 records.');
+      .catch((err) => {
+        if ((err as { name?: string })?.name === 'AbortError' && !timedOut) return;
+        setError(
+          timedOut
+            ? 'Loading HACKNOVA 2027 records timed out. Please retry.'
+            : 'Network error loading HACKNOVA 2027 records.'
+        );
       })
       .finally(() => {
-        if (active) setLoading(false);
+        window.clearTimeout(timeoutId);
+        if (activeRequestRef.current === controller) {
+          activeRequestRef.current = null;
+          setLoading(false);
+        }
       });
 
     return () => {
-      active = false;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+      if (activeRequestRef.current === controller) activeRequestRef.current = null;
     };
-  }, [token, buildQueryString, applySettingsToDrafts]);
+  }, [token, queryString, applySnapshot]);
 
   // Secure server-side polling every 10s so new student registrations appear automatically
   useEffect(() => {
@@ -420,9 +507,13 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   }
 
   async function handlePublishWinners() {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const winners = Object.entries(winnerSelection).map(([registrationId, val]) => ({
         registrationId,
@@ -437,30 +528,66 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           winners,
           resultsPublished: resultsPublishedDraft,
         }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Failed to publish winners.');
         return;
       }
-      setNotice(`Saved ${winners.length} winner(s). Published publicly: ${resultsPublishedDraft ? 'YES' : 'NO'}.`);
-      await loadData();
-    } catch {
-      setError('Network error updating winners.');
+      const savedWinners: Array<{ registrationId: string; rank: number; label: string }> = Array.isArray(data.winners)
+        ? data.winners
+        : winners;
+      const byId = new Map(savedWinners.map((w) => [w.registrationId, w]));
+      setRegistrations((prev) =>
+        prev.map((r) => {
+          const w = byId.get(r.id);
+          return {
+            ...r,
+            winnerRank: w ? w.rank : null,
+            winnerLabel: w ? w.label : null,
+            certificateEligible: w ? true : r.certificateEligible,
+          };
+        })
+      );
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              winners: data.winners ?? prev.winners,
+              resultsPublished: typeof data.resultsPublished === 'boolean' ? data.resultsPublished : resultsPublishedDraft,
+            }
+          : prev
+      );
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setNotice(`Saved ${savedWinners.length} winner(s). Published publicly: ${resultsPublishedDraft ? 'YES' : 'NO'}.`);
+    } catch (err) {
+      setError(
+        (err as { name?: string })?.name === 'AbortError'
+          ? 'Publishing winners timed out. Please retry.'
+          : 'Network error updating winners.'
+      );
     } finally {
+      window.clearTimeout(timeoutId);
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
 
   async function handleSendTeamEmail(registrationId: string, template: 'SHORTLISTED' | 'FINAL_ROUND' | 'WINNER') {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch('/api/admin/innovation-challenge-2027', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ action: 'send_round_email', registrationId, template }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -468,17 +595,27 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
         return;
       }
       setNotice(`${template} email dispatched (${data.deliveryStatus} via ${data.provider || 'provider'}).`);
-    } catch {
-      setError('Network error sending notification email.');
+    } catch (err) {
+      setError(
+        (err as { name?: string })?.name === 'AbortError'
+          ? 'Email dispatch request timed out. Please verify before retrying.'
+          : 'Network error sending notification email.'
+      );
     } finally {
+      window.clearTimeout(timeoutId);
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
 
   async function handleStatusUpdate(registrationId: string, nextStatus: RegistrationStatus) {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch('/api/admin/innovation-challenge-2027', {
         method: 'PATCH',
@@ -492,26 +629,55 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           status: nextStatus,
           adminNotes: adminNotesDraft,
         }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Failed to update registration status.');
         return;
       }
+      // Update row & KPI count immediately from confirmed server response (no full table reload)
+      let prevStatus: RegistrationStatus | null = null;
+      setRegistrations((prev) =>
+        prev.map((r) => {
+          if (r.id !== registrationId) return r;
+          prevStatus = r.status;
+          return data.registration
+            ? { ...r, ...data.registration, transactions: r.transactions, round1Submission: r.round1Submission }
+            : { ...r, status: nextStatus, adminNotes: adminNotesDraft };
+        })
+      );
+      if (prevStatus && prevStatus !== nextStatus) {
+        setSummary((prev) => {
+          if (!prev) return prev;
+          const delta = nextStatus === 'CONFIRMED' ? 1 : prevStatus === 'CONFIRMED' ? -1 : 0;
+          return delta === 0 ? prev : { ...prev, confirmed: Math.max(0, prev.confirmed + delta) };
+        });
+      }
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setNotice(`Updated registration status to ${nextStatus}.`);
       setSelectedReg(null);
-      await loadData();
-    } catch {
-      setError('Network error updating registration status.');
+    } catch (err) {
+      setError(
+        (err as { name?: string })?.name === 'AbortError'
+          ? 'Status update timed out. Please retry.'
+          : 'Network error updating registration status.'
+      );
     } finally {
+      window.clearTimeout(timeoutId);
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
 
   async function handleRoundReviewSave(registrationId: string) {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setNotice(null);
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch('/api/admin/innovation-challenge-2027', {
         method: 'PATCH',
@@ -538,18 +704,75 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           awsIntegrationVerified: awsVerifiedDraft,
           awsReviewNotes: awsReviewNotesDraft,
         }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Failed to save round evaluation.');
         return;
       }
+      // Update row & summary KPIs immediately from confirmed server response (no full table reload)
+      let prevR1: Round1SubmissionStatus | null = null;
+      let prevR2: Round2Status | null = null;
+      const confirmed = data.registration as Partial<AdminRegistrationRow> | undefined;
+      setRegistrations((prev) =>
+        prev.map((r) => {
+          if (r.id !== registrationId) return r;
+          prevR1 = r.round1Status || 'NOT_SUBMITTED';
+          prevR2 = r.round2Status || 'NOT_QUALIFIED';
+          const mergedSubmission = r.round1Submission
+            ? {
+                ...r.round1Submission,
+                status: confirmed?.round1Status ?? r1StatusDraft,
+                rubricScores: confirmed?.rubricScores ?? r.round1Submission.rubricScores,
+                juryScore: confirmed?.juryScore !== undefined ? confirmed.juryScore : r.round1Submission.juryScore,
+                juryFeedback: confirmed?.juryFeedback ?? r.round1Submission.juryFeedback,
+                round2RubricScores: confirmed?.round2RubricScores ?? r.round1Submission.round2RubricScores,
+                round2Score: confirmed?.round2Score !== undefined ? confirmed.round2Score : r.round1Submission.round2Score,
+                round2Feedback: confirmed?.round2Feedback ?? r.round1Submission.round2Feedback,
+                assignedJudge: confirmed?.assignedJudge !== undefined ? confirmed.assignedJudge : r.round1Submission.assignedJudge,
+                awsIntegrationVerified:
+                  confirmed?.awsIntegrationVerified !== undefined ? confirmed.awsIntegrationVerified : awsVerifiedDraft,
+                awsReviewNotes: confirmed?.awsReviewNotes ?? awsReviewNotesDraft,
+              }
+            : null;
+          return {
+            ...r,
+            ...(confirmed || {}),
+            transactions: r.transactions,
+            round1Submission: mergedSubmission,
+          };
+        })
+      );
+      if (prevR1 !== null || prevR2 !== null) {
+        const nextR1 = confirmed?.round1Status ?? r1StatusDraft;
+        const nextR2 = confirmed?.round2Status ?? r2StatusDraft;
+        const qualifiedSet = new Set<Round2Status>(['QUALIFIED', 'FINALIST', 'PRESENTED']);
+        setSummary((prev) => {
+          if (!prev) return prev;
+          const shortlistDelta = (nextR1 === 'SHORTLISTED' ? 1 : 0) - (prevR1 === 'SHORTLISTED' ? 1 : 0);
+          const r2Delta = (qualifiedSet.has(nextR2) ? 1 : 0) - (prevR2 && qualifiedSet.has(prevR2) ? 1 : 0);
+          return shortlistDelta === 0 && r2Delta === 0
+            ? prev
+            : {
+                ...prev,
+                shortlistedCount: Math.max(0, prev.shortlistedCount + shortlistDelta),
+                round2QualifiedCount: Math.max(0, prev.round2QualifiedCount + r2Delta),
+              };
+        });
+      }
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setNotice('Saved Round 1 / Round 2 review and jury feedback.');
       setSelectedReg(null);
-      await loadData();
-    } catch {
-      setError('Network error saving round review.');
+    } catch (err) {
+      setError(
+        (err as { name?: string })?.name === 'AbortError'
+          ? 'Saving round review timed out. Please retry.'
+          : 'Network error saving round review.'
+      );
     } finally {
+      window.clearTimeout(timeoutId);
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }
@@ -753,8 +976,16 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
 
       {/* Notices */}
       {error && (
-        <div className="p-3 rounded bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
-          {error}
+        <div className="p-3 rounded bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadData}
+            disabled={loading}
+            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            Retry
+          </button>
         </div>
       )}
       {notice && (
@@ -897,7 +1128,10 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             <select
               className="px-2.5 py-2 border border-slate-300 rounded text-xs bg-white"
               value={teamSizeFilter}
-              onChange={(e) => setTeamSizeFilter(e.target.value)}
+              onChange={(e) => {
+                setTeamSizeFilter(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="ALL">All Sizes</option>
               <option value="2">2 Members</option>
@@ -906,7 +1140,10 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             <select
               className="px-2.5 py-2 border border-slate-300 rounded text-xs bg-white"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="ALL">All Reg Status</option>
               <option value="CONFIRMED">Confirmed</option>
@@ -918,7 +1155,10 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             <select
               className="px-2.5 py-2 border border-slate-300 rounded text-xs bg-white"
               value={round1Filter}
-              onChange={(e) => setRound1Filter(e.target.value)}
+              onChange={(e) => {
+                setRound1Filter(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="ALL">All Round 1</option>
               <option value="NOT_SUBMITTED">Not Submitted</option>
@@ -930,7 +1170,10 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             <select
               className="px-2.5 py-2 border border-slate-300 rounded text-xs bg-white"
               value={round2Filter}
-              onChange={(e) => setRound2Filter(e.target.value)}
+              onChange={(e) => {
+                setRound2Filter(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="ALL">All Round 2</option>
               <option value="NOT_QUALIFIED">Not Qualified</option>
@@ -941,18 +1184,41 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             </select>
           </div>
 
-          <div className="px-4 py-2 border-b border-slate-100 bg-slate-50/50 flex items-center gap-3 text-xs">
-            <span className="text-slate-500">Theme:</span>
-            <select
-              className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
-              value={themeFilter}
-              onChange={(e) => setThemeFilter(e.target.value)}
-            >
-              <option value="all">All Themes</option>
-              {IC27_CHALLENGE_THEMES.map((t) => (
-                <option key={t.id} value={t.id}>{t.name}</option>
-              ))}
-            </select>
+          <div className="px-4 py-2 border-b border-slate-100 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-3">
+              <span className="text-slate-500">Theme:</span>
+              <select
+                className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
+                value={themeFilter}
+                onChange={(e) => {
+                  setThemeFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">All Themes</option>
+                {IC27_CHALLENGE_THEMES.map((t) => (
+                  <option key={t.id} value={t.id}>{t.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-3 text-[11px] text-slate-500">
+              {loading && hasLoaded && (
+                <span className="inline-flex items-center gap-1.5 text-orange-700 font-semibold">
+                  <span className="h-2 w-2 rounded-full bg-orange-500 animate-pulse" />
+                  Refreshing...
+                </span>
+              )}
+              {hasLoaded && (
+                <span>
+                  {pagination.totalFiltered === 0
+                    ? '0 matching teams'
+                    : `Showing ${(pagination.page - 1) * pagination.pageSize + 1}–${Math.min(
+                        pagination.page * pagination.pageSize,
+                        pagination.totalFiltered
+                      )} of ${pagination.totalFiltered}`}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -971,13 +1237,26 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {loading && (
-                  <tr>
-                    <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                      Loading registrations...
-                    </td>
-                  </tr>
-                )}
+                {loading && registrations.length === 0 &&
+                  Array.from({ length: 5 }).map((_, i) => (
+                    <tr key={`skeleton-${i}`} className="animate-pulse">
+                      <td className="px-3.5 py-3.5">
+                        <div className="h-3 w-20 bg-slate-200 rounded" />
+                        <div className="h-2.5 w-14 bg-slate-100 rounded mt-1.5" />
+                      </td>
+                      <td className="px-3.5 py-3.5">
+                        <div className="h-3 w-32 bg-slate-200 rounded" />
+                        <div className="h-2.5 w-44 bg-slate-100 rounded mt-1.5" />
+                      </td>
+                      <td className="px-3.5 py-3.5"><div className="h-4 w-14 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5"><div className="h-4 w-20 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5"><div className="h-4 w-20 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5"><div className="h-4 w-16 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5"><div className="h-3 w-8 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5"><div className="h-4 w-16 bg-slate-200 rounded" /></td>
+                      <td className="px-3.5 py-3.5 text-right"><div className="h-3 w-12 bg-slate-200 rounded ml-auto" /></td>
+                    </tr>
+                  ))}
                 {!loading && registrations.length === 0 && (
                   <tr>
                     <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
@@ -985,7 +1264,7 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                     </td>
                   </tr>
                 )}
-                {!loading &&
+                {registrations.length > 0 &&
                   registrations.map((r) => {
                     const size = r.teamSize === 2 || r.teamSize === 3 ? r.teamSize : r.participants.length;
                     const verifiedCount = r.participants.filter((p) => p.emailVerified).length;
@@ -1097,6 +1376,33 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
               </tbody>
             </table>
           </div>
+
+          {pagination.totalPages > 1 && (
+            <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between text-xs">
+              <span className="text-slate-600">
+                Page <strong className="text-slate-900">{pagination.page}</strong> of{' '}
+                <strong className="text-slate-900">{pagination.totalPages}</strong> ({pagination.totalFiltered} teams)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading || pagination.page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700 cursor-pointer disabled:opacity-40"
+                >
+                  &larr; Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || pagination.page >= pagination.totalPages}
+                  onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                  className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700 cursor-pointer disabled:opacity-40"
+                >
+                  Next &rarr;
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1378,7 +1684,14 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {auditLogs.length === 0 && (
+                {loading && auditLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
+                      Loading audit logs...
+                    </td>
+                  </tr>
+                )}
+                {!loading && auditLogs.length === 0 && (
                   <tr>
                     <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
                       No audit events recorded yet.

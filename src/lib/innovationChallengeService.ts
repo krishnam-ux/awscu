@@ -2519,25 +2519,25 @@ export async function reviewRound1AndRound2(params: {
   }
 
   reg.updatedAt = now;
-  await innovationChallengeDb.createOrUpdateDraft(reg);
-
-  const existingSub = await innovationChallengeDb.getRound1Submission(reg.id, true);
-  if (existingSub) {
-    existingSub.status = reg.round1Status;
-    existingSub.rubricScores = reg.rubricScores;
-    existingSub.juryScore = reg.juryScore;
-    existingSub.juryFeedback = reg.juryFeedback;
-    existingSub.round2RubricScores = reg.round2RubricScores;
-    existingSub.round2Score = reg.round2Score;
-    existingSub.round2Feedback = reg.round2Feedback;
-    existingSub.assignedJudge = reg.assignedJudge;
-    existingSub.awsIntegrationVerified = reg.awsIntegrationVerified;
-    existingSub.awsReviewNotes = reg.awsReviewNotes;
-    existingSub.reviewedBy = params.actor;
-    existingSub.reviewedAt = now;
-    existingSub.updatedAt = now;
-    await innovationChallengeDb.saveRound1Submission(existingSub);
-  }
+  await Promise.all([
+    innovationChallengeDb.updateRoundReviewFields(reg),
+    innovationChallengeDb.updateRound1SubmissionReview({
+      registrationId: reg.id,
+      status: reg.round1Status,
+      rubricScores: reg.rubricScores,
+      juryScore: reg.juryScore,
+      juryFeedback: reg.juryFeedback,
+      round2RubricScores: reg.round2RubricScores,
+      round2Score: reg.round2Score,
+      round2Feedback: reg.round2Feedback,
+      assignedJudge: reg.assignedJudge,
+      awsIntegrationVerified: reg.awsIntegrationVerified,
+      awsReviewNotes: reg.awsReviewNotes,
+      reviewedBy: params.actor,
+      reviewedAt: now,
+      updatedAt: now,
+    }),
+  ]);
 
   await logAudit({
     registrationId: reg.id,
@@ -2682,7 +2682,13 @@ export async function updateAdminRegistrationStatus(params: {
   }
   reg.updatedAt = new Date().toISOString();
 
-  await innovationChallengeDb.createOrUpdateDraft(reg);
+  await innovationChallengeDb.updateRegistrationStatusFields({
+    id: reg.id,
+    status: reg.status,
+    adminNotes: reg.adminNotes,
+    confirmedAt: reg.confirmedAt,
+    updatedAt: reg.updatedAt,
+  });
 
   await logAudit({
     registrationId: reg.id,

@@ -208,7 +208,7 @@ function getIc27Sql(): any {
 
   ic27SqlClient = postgres(raw, {
     ssl: isLocal ? false : 'require',
-    max: 3,
+    max: 5,
     idle_timeout: 20,
     connect_timeout: 15,
     prepare: isTransactionPooler ? false : true,
@@ -1281,9 +1281,11 @@ export const innovationChallengeDb = {
     }
     if (shouldUsePostgres()) {
       const sql = await getIc27Postgres();
-      const rows = await sql`SELECT * FROM ic27_registrations WHERE id = ${id} LIMIT 1`;
+      const [rows, pRows] = await Promise.all([
+        sql`SELECT * FROM ic27_registrations WHERE id = ${id} LIMIT 1`,
+        sql`SELECT * FROM ic27_participants WHERE registration_id = ${id} ORDER BY slot ASC`,
+      ]);
       if (rows.length === 0) return null;
-      const pRows = await sql`SELECT * FROM ic27_participants WHERE registration_id = ${id} ORDER BY slot ASC`;
       return mapRegistrationRow(rows[0], pRows.map(mapParticipantRow));
     }
     const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
@@ -1313,6 +1315,179 @@ export const innovationChallengeDb = {
     const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
     const found = list.find((r) => (r.registrationCode || '').toUpperCase() === clean);
     return found ? normalizeLegacyRegistration(found) : null;
+  },
+
+  /**
+   * Fast single-row status/admin-notes update without rewriting participant rows or opening a multi-RTT transaction.
+   */
+  async updateRegistrationStatusFields(params: {
+    id: string;
+    status: RegistrationStatus;
+    adminNotes: string;
+    confirmedAt: string | null;
+    updatedAt: string;
+  }): Promise<void> {
+    if (memoryModeEnabled) {
+      const found = memoryStore.registrations.find((r) => r.id === params.id);
+      if (found) {
+        found.status = params.status;
+        found.adminNotes = params.adminNotes;
+        found.confirmedAt = params.confirmedAt;
+        found.updatedAt = params.updatedAt;
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        UPDATE ic27_registrations
+        SET status = ${params.status},
+            admin_notes = ${params.adminNotes},
+            confirmed_at = ${params.confirmedAt},
+            updated_at = ${params.updatedAt}
+        WHERE id = ${params.id}
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.registrations, async () => {
+      const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+      const idx = list.findIndex((r) => r.id === params.id);
+      if (idx >= 0) {
+        list[idx] = {
+          ...list[idx],
+          status: params.status,
+          adminNotes: params.adminNotes,
+          confirmedAt: params.confirmedAt,
+          updatedAt: params.updatedAt,
+        };
+        await writeJsonFile(FILES.registrations, list);
+      }
+    });
+  },
+
+  /**
+   * Fast single-row Round 1 / Round 2 review update on ic27_registrations without touching participants.
+   */
+  async updateRoundReviewFields(reg: InnovationRegistration): Promise<void> {
+    if (memoryModeEnabled) {
+      const idx = memoryStore.registrations.findIndex((r) => r.id === reg.id);
+      if (idx >= 0) memoryStore.registrations[idx] = clone(reg);
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        UPDATE ic27_registrations
+        SET round1_status = ${reg.round1Status},
+            round2_status = ${reg.round2Status},
+            rubric_scores = ${reg.rubricScores ? sql.json(reg.rubricScores) : null},
+            jury_score = ${reg.juryScore},
+            jury_feedback = ${reg.juryFeedback},
+            round2_rubric_scores = ${reg.round2RubricScores ? sql.json(reg.round2RubricScores) : null},
+            round2_score = ${reg.round2Score},
+            round2_feedback = ${reg.round2Feedback},
+            assigned_judge = ${reg.assignedJudge},
+            certificate_eligible = ${reg.certificateEligible},
+            aws_integration_verified = ${reg.awsIntegrationVerified},
+            aws_review_notes = ${reg.awsReviewNotes || ''},
+            round2_qualified_at = ${reg.round2QualifiedAt},
+            updated_at = ${reg.updatedAt}
+        WHERE id = ${reg.id}
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.registrations, async () => {
+      const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+      const idx = list.findIndex((r) => r.id === reg.id);
+      if (idx >= 0) {
+        list[idx] = reg;
+        await writeJsonFile(FILES.registrations, list);
+      }
+    });
+  },
+
+  /**
+   * Fast single-row review update on ic27_round1_submissions without fetching or re-uploading base64 blobs.
+   */
+  async updateRound1SubmissionReview(params: {
+    registrationId: string;
+    status: Round1SubmissionStatus;
+    rubricScores: JudgingRubricScores | null;
+    juryScore: number | null;
+    juryFeedback: string;
+    round2RubricScores: JudgingRubricScores | null;
+    round2Score: number | null;
+    round2Feedback: string;
+    assignedJudge: string | null;
+    awsIntegrationVerified: boolean;
+    awsReviewNotes: string;
+    reviewedBy: string;
+    reviewedAt: string;
+    updatedAt: string;
+  }): Promise<void> {
+    if (memoryModeEnabled) {
+      const s = memoryStore.submissions.find((item) => item.registrationId === params.registrationId);
+      if (s) {
+        s.status = params.status;
+        s.rubricScores = params.rubricScores ? clone(params.rubricScores) : null;
+        s.juryScore = params.juryScore;
+        s.juryFeedback = params.juryFeedback;
+        s.round2RubricScores = params.round2RubricScores ? clone(params.round2RubricScores) : null;
+        s.round2Score = params.round2Score;
+        s.round2Feedback = params.round2Feedback;
+        s.assignedJudge = params.assignedJudge;
+        s.awsIntegrationVerified = params.awsIntegrationVerified;
+        s.awsReviewNotes = params.awsReviewNotes;
+        s.reviewedBy = params.reviewedBy;
+        s.reviewedAt = params.reviewedAt;
+        s.updatedAt = params.updatedAt;
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        UPDATE ic27_round1_submissions
+        SET status = ${params.status},
+            rubric_scores = ${params.rubricScores ? sql.json(params.rubricScores) : null},
+            jury_score = ${params.juryScore},
+            jury_feedback = ${params.juryFeedback},
+            round2_rubric_scores = ${params.round2RubricScores ? sql.json(params.round2RubricScores) : null},
+            round2_score = ${params.round2Score},
+            round2_feedback = ${params.round2Feedback},
+            assigned_judge = ${params.assignedJudge},
+            aws_integration_verified = ${params.awsIntegrationVerified},
+            aws_review_notes = ${params.awsReviewNotes},
+            reviewed_by = ${params.reviewedBy},
+            reviewed_at = ${params.reviewedAt},
+            updated_at = ${params.updatedAt}
+        WHERE registration_id = ${params.registrationId}
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.submissions, async () => {
+      const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+      const idx = list.findIndex((item) => item.registrationId === params.registrationId);
+      if (idx >= 0) {
+        list[idx] = {
+          ...list[idx],
+          status: params.status,
+          rubricScores: params.rubricScores,
+          juryScore: params.juryScore,
+          juryFeedback: params.juryFeedback,
+          round2RubricScores: params.round2RubricScores,
+          round2Score: params.round2Score,
+          round2Feedback: params.round2Feedback,
+          assignedJudge: params.assignedJudge,
+          awsIntegrationVerified: params.awsIntegrationVerified,
+          awsReviewNotes: params.awsReviewNotes,
+          reviewedBy: params.reviewedBy,
+          reviewedAt: params.reviewedAt,
+          updatedAt: params.updatedAt,
+        };
+        await writeJsonFile(FILES.submissions, list);
+      }
+    });
   },
 
   async saveRound1Submission(sub: Round1SubmissionRecord): Promise<Round1SubmissionRecord> {
@@ -1502,9 +1677,12 @@ export const innovationChallengeDb = {
     }
     if (shouldUsePostgres()) {
       const sql = await getIc27Postgres();
-      const rows = await sql`SELECT * FROM ic27_registrations ORDER BY created_at DESC`;
+      // Fetch registrations and participants concurrently (1 RTT instead of 2 sequential RTTs)
+      const [rows, pRows] = await Promise.all([
+        sql`SELECT * FROM ic27_registrations ORDER BY created_at DESC`,
+        sql`SELECT * FROM ic27_participants ORDER BY slot ASC`,
+      ]);
       if (rows.length === 0) return [];
-      const pRows = await sql`SELECT * FROM ic27_participants ORDER BY slot ASC`;
       const byReg = new Map<string, InnovationParticipant[]>();
       for (const pr of pRows) {
         const mapped = mapParticipantRow(pr);
