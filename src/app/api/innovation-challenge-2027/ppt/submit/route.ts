@@ -24,7 +24,7 @@ function extractCookieToken(request: Request, name: string): string | null {
 function handleError(err: unknown) {
   if (err instanceof ServiceError) {
     return NextResponse.json(
-      { error: err.message, code: err.code },
+      { error: err.message, code: err.code, ...(err.payload || {}) },
       { status: err.statusCode, headers: noStore }
     );
   }

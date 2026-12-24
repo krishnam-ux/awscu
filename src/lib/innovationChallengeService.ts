@@ -66,11 +66,39 @@ export const OTP_MAX_ATTEMPTS = 5;
 export class ServiceError extends Error {
   statusCode: number;
   code: string;
-  constructor(message: string, statusCode = 400, code = 'VALIDATION_ERROR') {
+  payload?: Record<string, unknown>;
+  constructor(message: string, statusCode = 400, code = 'VALIDATION_ERROR', payload?: Record<string, unknown>) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
+    this.payload = payload;
   }
+}
+
+export const IC27_PPT_UPDATE_EMAIL = 'awssbgchandigarhuniversity@gmail.com';
+
+function createSubmissionLockedError(
+  reg: InnovationRegistration,
+  existing?: { fileName?: string | null; projectTitle?: string | null; submittedAt?: string | null; status?: string | null } | null
+): ServiceError {
+  const fileName = existing?.fileName || reg.pptFileName || null;
+  const projectTitle = existing?.projectTitle || reg.projectTitle || '';
+  const submittedAt = existing?.submittedAt || reg.pptSubmittedAt || null;
+  const status = existing?.status || reg.round1Status || 'SUBMITTED';
+  return new ServiceError(
+    `Your team has already submitted a Round 1 presentation and further uploads are permanently locked. To request an updated PPT, email ${IC27_PPT_UPDATE_EMAIL} with your Registration ID and updated deck.`,
+    409,
+    'SUBMISSION_LOCKED',
+    {
+      existingSubmission: {
+        fileName,
+        projectTitle,
+        submittedAt,
+        status,
+        registrationCode: reg.registrationCode || reg.id,
+      },
+    }
+  );
 }
 
 export function generateSessionToken(): string {
@@ -2107,12 +2135,9 @@ export async function submitRound1Presentation(params: {
     );
   }
 
-  if (reg.round1Status === 'SHORTLISTED' || reg.round1Status === 'REJECTED') {
-    throw new ServiceError(
-      'Your Round 1 submission has already been evaluated and is locked.',
-      409,
-      'SUBMISSION_LOCKED'
-    );
+  if (reg.round1Status && reg.round1Status !== 'NOT_SUBMITTED') {
+    const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+    throw createSubmissionLockedError(reg, existingMeta);
   }
 
   const githubUrl = sanitizeOptionalHttpUrl(params.githubUrl, 'GitHub repository URL');
@@ -2124,6 +2149,9 @@ export async function submitRound1Presentation(params: {
 
   // Enforce mandatory Participant AWS Technology Integration requirements
   const existingFull = await innovationChallengeDb.getRound1Submission(reg.id, true);
+  if (existingFull && existingFull.status !== 'NOT_SUBMITTED') {
+    throw createSubmissionLockedError(reg, existingFull);
+  }
 
   const awsServices = Array.from(
     new Set(
@@ -2461,13 +2489,11 @@ async function authorizeRound1Team(params: {
 
   if (
     params.requireOpenAndUnlocked !== false &&
-    (reg.round1Status === 'SHORTLISTED' || reg.round1Status === 'REJECTED')
+    reg.round1Status &&
+    reg.round1Status !== 'NOT_SUBMITTED'
   ) {
-    throw new ServiceError(
-      'Your Round 1 submission has already been evaluated and is locked.',
-      409,
-      'SUBMISSION_LOCKED'
-    );
+    const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+    throw createSubmissionLockedError(reg, existingMeta);
   }
 
   return { reg, settings };
@@ -2642,6 +2668,9 @@ export async function initRound1ChunkedUploadService(params: {
 }): Promise<{ uploadId: string; chunkSizeBytes: number; maxFileSizeMb: number }> {
   const { reg, settings } = await authorizeRound1Team(params);
   const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+  if (existingMeta && existingMeta.status !== 'NOT_SUBMITTED') {
+    throw createSubmissionLockedError(reg, existingMeta);
+  }
 
   const pptCheck = validateFileExtensionAndSize({
     fileName: params.fileName,
@@ -2697,7 +2726,7 @@ export async function initRound1ChunkedUploadService(params: {
   const leaderEmail = reg.participants.find((p) => p.role === 'LEADER')?.email || '';
   const now = new Date().toISOString();
 
-  await innovationChallengeDb.initRound1ChunkedUpload({
+  const initStatus = await innovationChallengeDb.initRound1ChunkedUpload({
     id: existingMeta?.id || makeId('ic27_r1'),
     registrationId: reg.id,
     registrationCode: reg.registrationCode || reg.id,
@@ -2710,6 +2739,11 @@ export async function initRound1ChunkedUploadService(params: {
     hasEvidence: Boolean(params.evidenceMeta),
     now,
   });
+
+  if (initStatus === 'LOCKED') {
+    const latestMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+    throw createSubmissionLockedError(reg, latestMeta);
+  }
 
   return {
     uploadId,
@@ -2799,6 +2833,9 @@ export async function finalizeRound1ChunkedUploadService(params: {
 
   const { reg, settings } = await authorizeRound1Team(params);
   const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+  if (existingMeta && existingMeta.status !== 'NOT_SUBMITTED') {
+    throw createSubmissionLockedError(reg, existingMeta);
+  }
 
   const pptCheck = validateFileExtensionAndSize({
     fileName: params.fileName,
@@ -2947,6 +2984,10 @@ export async function finalizeRound1ChunkedUploadService(params: {
     now,
   });
 
+  if (finalized.locked) {
+    const latestMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+    throw createSubmissionLockedError(reg, latestMeta);
+  }
   if (!finalized.committed) {
     throw new ServiceError('Upload session expired or already finalized. Please refresh to verify status.', 409, 'UPLOAD_SESSION_EXPIRED');
   }

@@ -1694,8 +1694,7 @@ export const innovationChallengeDb = {
 
   /**
    * Initializes a zero-schema-change staged chunked upload in ic27_round1_submissions.
-   * - First-time upload: creates a hidden status='NOT_SUBMITTED' placeholder row.
-   * - Replacement upload: preserves committed base64 untouched before the stage marker.
+   * Permanently refuses to modify or stage over any already-submitted row (status <> 'NOT_SUBMITTED').
    */
   async initRound1ChunkedUpload(params: {
     id: string;
@@ -1709,11 +1708,12 @@ export const innovationChallengeDb = {
     hasArchitecture: boolean;
     hasEvidence: boolean;
     now: string;
-  }): Promise<void> {
+  }): Promise<'OK' | 'LOCKED'> {
     const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
     if (memoryModeEnabled) {
       const existing = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
       if (existing) {
+        if (existing.status !== 'NOT_SUBMITTED') return 'LOCKED';
         existing.storageDataBase64 = stripStageMarker(existing.storageDataBase64) + marker;
         if (params.hasArchitecture) {
           existing.awsArchitectureDataBase64 = stripStageMarker(existing.awsArchitectureDataBase64) + marker;
@@ -1764,46 +1764,55 @@ export const innovationChallengeDb = {
           updatedAt: params.now,
         });
       }
-      return;
+      return 'OK';
     }
     if (shouldUsePostgres()) {
       const sql = await getIc27Postgres();
-      const updated = await sql`
-        UPDATE ic27_round1_submissions
-        SET storage_data_base64 = split_part(storage_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker},
-            aws_architecture_data_base64 = CASE
-              WHEN ${params.hasArchitecture} THEN split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
-              ELSE split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1)
-            END,
-            aws_evidence_data_base64 = CASE
-              WHEN ${params.hasEvidence} THEN split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
-              ELSE split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1)
-            END
+      const existingRows = await sql`
+        SELECT id, status FROM ic27_round1_submissions
         WHERE registration_id = ${params.registrationId}
-        RETURNING id
+        LIMIT 1
       `;
-      if (updated.length === 0) {
-        await sql`
-          INSERT INTO ic27_round1_submissions (
-            id, registration_id, registration_code, file_name, mime_type, size_bytes,
-            storage_provider, storage_data_base64,
-            aws_architecture_data_base64, aws_evidence_data_base64,
-            uploaded_by_email, status, submitted_at, updated_at
-          ) VALUES (
-            ${params.id}, ${params.registrationId}, ${params.registrationCode},
-            ${params.fileName}, ${params.mimeType}, ${Math.max(1, params.sizeBytes)},
-            'DB_INLINE', ${marker},
-            ${params.hasArchitecture ? marker : ''}, ${params.hasEvidence ? marker : ''},
-            ${params.uploadedByEmail}, 'NOT_SUBMITTED', ${params.now}, ${params.now}
-          )
+      if (existingRows.length > 0) {
+        if (String(existingRows[0].status) !== 'NOT_SUBMITTED') return 'LOCKED';
+        const updated = await sql`
+          UPDATE ic27_round1_submissions
+          SET storage_data_base64 = split_part(storage_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker},
+              aws_architecture_data_base64 = CASE
+                WHEN ${params.hasArchitecture} THEN split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
+                ELSE split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1)
+              END,
+              aws_evidence_data_base64 = CASE
+                WHEN ${params.hasEvidence} THEN split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
+                ELSE split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1)
+              END
+          WHERE registration_id = ${params.registrationId}
+            AND status = 'NOT_SUBMITTED'
+          RETURNING id
         `;
+        return updated.length > 0 ? 'OK' : 'LOCKED';
       }
-      return;
+      await sql`
+        INSERT INTO ic27_round1_submissions (
+          id, registration_id, registration_code, file_name, mime_type, size_bytes,
+          storage_provider, storage_data_base64,
+          aws_architecture_data_base64, aws_evidence_data_base64,
+          uploaded_by_email, status, submitted_at, updated_at
+        ) VALUES (
+          ${params.id}, ${params.registrationId}, ${params.registrationCode},
+          ${params.fileName}, ${params.mimeType}, ${Math.max(1, params.sizeBytes)},
+          'DB_INLINE', ${marker},
+          ${params.hasArchitecture ? marker : ''}, ${params.hasEvidence ? marker : ''},
+          ${params.uploadedByEmail}, 'NOT_SUBMITTED', ${params.now}, ${params.now}
+        )
+      `;
+      return 'OK';
     }
-    await withCollectionLock(FILES.submissions, async () => {
+    return withCollectionLock(FILES.submissions, async () => {
       const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
       const existing = list.find((s) => s.registrationId === params.registrationId);
       if (existing) {
+        if (existing.status !== 'NOT_SUBMITTED') return 'LOCKED';
         existing.storageDataBase64 = stripStageMarker(existing.storageDataBase64) + marker;
         if (params.hasArchitecture) {
           existing.awsArchitectureDataBase64 = stripStageMarker(existing.awsArchitectureDataBase64) + marker;
@@ -1855,6 +1864,7 @@ export const innovationChallengeDb = {
         });
       }
       await writeJsonFile(FILES.submissions, list);
+      return 'OK';
     });
   },
 
@@ -2095,16 +2105,17 @@ export const innovationChallengeDb = {
     awsArchitectureFile: AwsAssetMeta | null;
     awsEvidenceFile: AwsAssetMeta | null;
     now: string;
-  }): Promise<{ committed: boolean; hadPreviousSubmission: boolean }> {
+  }): Promise<{ committed: boolean; locked?: boolean; hadPreviousSubmission: boolean }> {
     const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
 
     if (memoryModeEnabled) {
       const sub = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
       const reg = memoryStore.registrations.find((r) => r.id === params.registrationId);
       if (!sub || !reg) return { committed: false, hadPreviousSubmission: false };
+      if (sub.status !== 'NOT_SUBMITTED') return { committed: false, locked: true, hadPreviousSubmission: true };
       const pptStaged = getStagedSlice(sub.storageDataBase64, params.uploadId);
       if (pptStaged === null) return { committed: false, hadPreviousSubmission: false };
-      const hadPrev = sub.status !== 'NOT_SUBMITTED';
+      const hadPrev = false;
       const archStaged = getStagedSlice(sub.awsArchitectureDataBase64, params.uploadId);
       const evStaged = getStagedSlice(sub.awsEvidenceDataBase64, params.uploadId);
 
@@ -2152,15 +2163,17 @@ export const innovationChallengeDb = {
         const existingRows = await tx`
           SELECT status FROM ic27_round1_submissions
           WHERE registration_id = ${params.registrationId}
-            AND strpos(storage_data_base64, ${marker}) > 0
           FOR UPDATE
         `;
         if (existingRows.length === 0) {
           return { committed: false, hadPreviousSubmission: false };
         }
-        const hadPreviousSubmission = String(existingRows[0].status) !== 'NOT_SUBMITTED';
+        if (String(existingRows[0].status) !== 'NOT_SUBMITTED') {
+          return { committed: false, locked: true, hadPreviousSubmission: true };
+        }
+        const hadPreviousSubmission = false;
 
-        await tx`
+        const finalizedRows = await tx`
           UPDATE ic27_round1_submissions
           SET project_title = ${params.projectTitle},
               project_description = ${params.projectDescription},
@@ -2188,8 +2201,13 @@ export const innovationChallengeDb = {
               submitted_at = ${params.now},
               updated_at = ${params.now}
           WHERE registration_id = ${params.registrationId}
+            AND status = 'NOT_SUBMITTED'
             AND strpos(storage_data_base64, ${marker}) > 0
+          RETURNING id
         `;
+        if (finalizedRows.length === 0) {
+          return { committed: false, hadPreviousSubmission: false };
+        }
 
         await tx`
           UPDATE ic27_registrations
@@ -2213,9 +2231,10 @@ export const innovationChallengeDb = {
       const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
       const sub = list.find((s) => s.registrationId === params.registrationId);
       if (!sub) return { committed: false, hadPreviousSubmission: false };
+      if (sub.status !== 'NOT_SUBMITTED') return { committed: false, locked: true, hadPreviousSubmission: true };
       const pptStaged = getStagedSlice(sub.storageDataBase64, params.uploadId);
       if (pptStaged === null) return { committed: false, hadPreviousSubmission: false };
-      const hadPrev = sub.status !== 'NOT_SUBMITTED';
+      const hadPrev = false;
       const archStaged = getStagedSlice(sub.awsArchitectureDataBase64, params.uploadId);
       const evStaged = getStagedSlice(sub.awsEvidenceDataBase64, params.uploadId);
       sub.projectTitle = params.projectTitle;

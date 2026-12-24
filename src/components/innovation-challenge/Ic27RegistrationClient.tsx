@@ -157,6 +157,7 @@ function Round1PptUploader({
   registrationId,
   initialCode,
   initialFileName,
+  initialProjectTitle,
   initialSubmittedAt,
   initialRound1Status,
   maxFileSizeMb,
@@ -167,11 +168,12 @@ function Round1PptUploader({
   registrationId?: string;
   initialCode?: string;
   initialFileName?: string | null;
+  initialProjectTitle?: string | null;
   initialSubmittedAt?: string | null;
   initialRound1Status?: string;
   maxFileSizeMb: number;
   submissionsOpen: boolean;
-  onUploaded?: (fileName: string, submittedAt: string, status: string) => void;
+  onUploaded?: (fileName: string, submittedAt: string, status: string, projectTitle?: string) => void;
 }) {
   const [regCode, setRegCode] = useState(initialCode || '');
   const [leaderEmail, setLeaderEmail] = useState('');
@@ -196,12 +198,34 @@ function Round1PptUploader({
   const [uploadStage, setUploadStage] = useState('');
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(initialFileName || null);
+  const [submittedProjectTitle, setSubmittedProjectTitle] = useState<string>(initialProjectTitle || '');
+  const [submittedRegCode, setSubmittedRegCode] = useState<string>(initialCode || '');
   const [uploadedAt, setUploadedAt] = useState<string | null>(initialSubmittedAt || null);
   const [roundStatus, setRoundStatus] = useState<string>(initialRound1Status || 'NOT_SUBMITTED');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const submitInFlightRef = useRef(false);
 
-  const locked = roundStatus === 'SHORTLISTED' || roundStatus === 'REJECTED';
+  // Permanently lock the submission UI once a team has submitted their Round 1 PPT
+  const isSubmittedLocked = Boolean(uploadedFileName) || (Boolean(roundStatus) && roundStatus !== 'NOT_SUBMITTED');
+  const locked = isSubmittedLocked;
+
+  function applyLockedSubmissionFromServer(data: Record<string, unknown>) {
+    const existing = data.existingSubmission as
+      | { fileName?: string | null; projectTitle?: string | null; submittedAt?: string | null; status?: string | null; registrationCode?: string | null }
+      | undefined;
+    if (!existing) return false;
+    setUploadedFileName(existing.fileName || 'Submitted Round 01 Deck');
+    if (existing.projectTitle) setSubmittedProjectTitle(existing.projectTitle);
+    if (existing.submittedAt) setUploadedAt(existing.submittedAt);
+    if (existing.registrationCode) setSubmittedRegCode(existing.registrationCode);
+    setRoundStatus(existing.status || 'SUBMITTED');
+    setFile(null);
+    setMsg(null);
+    if (existing.fileName) {
+      onUploaded?.(existing.fileName, existing.submittedAt || '', existing.status || 'SUBMITTED', existing.projectTitle || undefined);
+    }
+    return true;
+  }
 
   function pickFile(candidate: File | null) {
     setMsg(null);
@@ -305,7 +329,7 @@ function Round1PptUploader({
 
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
-    if (submitInFlightRef.current || uploading) return;
+    if (submitInFlightRef.current || uploading || locked) return;
     setMsg(null);
     if (!file) {
       setMsg({ type: 'err', text: 'Attach a PPT, PPTX, or PDF file before uploading.' });
@@ -379,6 +403,9 @@ function Round1PptUploader({
       const initRes = await postJsonWithTimeout({ phase: 'init', ...metadataPayload }, 30_000);
       if (!initRes.ok) {
         setProgress(0);
+        if (initRes.status === 409 && initRes.data.code === 'SUBMISSION_LOCKED' && applyLockedSubmissionFromServer(initRes.data)) {
+          return;
+        }
         setMsg({ type: 'err', text: extractActionableError(initRes.status, initRes.rawText, initRes.data) });
         return;
       }
@@ -461,23 +488,37 @@ function Round1PptUploader({
       const finRes = await postJsonWithTimeout({ phase: 'finalize', uploadId, ...metadataPayload }, 45_000);
       if (!finRes.ok) {
         setProgress(0);
+        if (finRes.status === 409 && finRes.data.code === 'SUBMISSION_LOCKED' && applyLockedSubmissionFromServer(finRes.data)) {
+          return;
+        }
         setMsg({ type: 'err', text: extractActionableError(finRes.status, finRes.rawText, finRes.data) });
         return;
       }
 
       activeUploadId = '';
-      const sub = (finRes.data.submission || {}) as { fileName?: string; submittedAt?: string; status?: string };
+      const sub = (finRes.data.submission || {}) as {
+        fileName?: string;
+        projectTitle?: string;
+        submittedAt?: string;
+        status?: string;
+        registrationCode?: string;
+      };
       const subName = sub.fileName || file.name;
+      const subTitle = sub.projectTitle || projectTitle.trim() || submittedProjectTitle;
       const subAt = sub.submittedAt || new Date().toISOString();
       const nextStatus = sub.status || 'SUBMITTED';
       setProgress(100);
       setUploadStage('Upload complete');
       setUploadedFileName(subName);
+      setSubmittedProjectTitle(subTitle);
+      if (sub.registrationCode) setSubmittedRegCode(sub.registrationCode);
       setUploadedAt(subAt);
       setRoundStatus(nextStatus);
       setFile(null);
-      setMsg({ type: 'ok', text: `Round 01 presentation "${subName}" uploaded securely and linked to your team.` });
-      onUploaded?.(subName, subAt, nextStatus);
+      setArchFile(null);
+      setEvidenceFile(null);
+      setMsg(null);
+      onUploaded?.(subName, subAt, nextStatus, subTitle);
     } catch (err) {
       if (activeUploadId) {
         await postJsonWithTimeout({ phase: 'abort', ...authPayload, uploadId: activeUploadId }, 10_000).catch(() => null);
@@ -494,6 +535,97 @@ function Round1PptUploader({
       submitInFlightRef.current = false;
       setUploading(false);
     }
+  }
+
+  if (isSubmittedLocked) {
+    return (
+      <div id="ppt-submission" className="border-t-2 border-emerald-700 bg-[#FAF8F3] p-6 sm:p-10 space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#0A0A0C]/12 pb-5">
+          <div className="flex items-start gap-4">
+            <div className="w-11 h-11 rounded-full bg-emerald-700 text-white flex items-center justify-center shrink-0">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </div>
+            <div>
+              <div className="hn-mono text-[10px] uppercase tracking-[0.2em] text-emerald-800 font-semibold">
+                Round 01 · Submission Locked
+              </div>
+              <h3 className="hn-display font-semibold text-2xl sm:text-3xl text-[#0A0A0C] mt-1">
+                Submission Successful
+              </h3>
+            </div>
+          </div>
+          <span className="hn-mono text-[10px] uppercase tracking-[0.14em] px-3 py-1.5 bg-emerald-700/10 border border-emerald-700/30 text-emerald-900 font-semibold">
+            {roundStatus === 'NOT_SUBMITTED' ? 'SUBMITTED' : roundStatus.replace('_', ' ')}
+          </span>
+        </div>
+
+        <p className="text-sm sm:text-base text-[#3E3B35] leading-relaxed">
+          Your team&apos;s Round 01 presentation has been <strong className="text-[#0A0A0C]">received, securely stored, and permanently locked</strong> for evaluation. Further uploads or replacements through this portal are disabled to protect submission integrity.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-white border border-[#0A0A0C]/15 p-5">
+          <div>
+            <div className="hn-mono text-[10px] uppercase tracking-[0.16em] text-[#6B665D]">
+              Submitted PPT File
+            </div>
+            <div className="hn-mono text-sm font-semibold text-[#0A0A0C] mt-1 break-all">
+              {uploadedFileName || 'Round 01 Presentation'}
+            </div>
+          </div>
+          <div>
+            <div className="hn-mono text-[10px] uppercase tracking-[0.16em] text-[#6B665D]">
+              Project Title
+            </div>
+            <div className="text-sm font-semibold text-[#0A0A0C] mt-1">
+              {submittedProjectTitle || 'Not specified'}
+            </div>
+          </div>
+          <div>
+            <div className="hn-mono text-[10px] uppercase tracking-[0.16em] text-[#6B665D]">
+              Submission Date &amp; Time
+            </div>
+            <div className="hn-mono text-sm text-[#0A0A0C] mt-1">
+              {uploadedAt ? new Date(uploadedAt).toLocaleString() : 'Recorded securely'}
+            </div>
+          </div>
+          <div>
+            <div className="hn-mono text-[10px] uppercase tracking-[0.16em] text-[#6B665D]">
+              Registration ID
+            </div>
+            <div className="hn-mono text-sm font-semibold text-[#0A0A0C] mt-1">
+              {submittedRegCode || regCode || 'Confirmed Team'}
+            </div>
+          </div>
+        </div>
+
+        <div className="border-l-2 border-[#E8491D] bg-[#E8491D]/8 px-5 py-4 space-y-2">
+          <div className="hn-mono text-[10px] uppercase tracking-[0.18em] text-[#E8491D] font-semibold">
+            Need to Submit an Updated PPT?
+          </div>
+          <p className="text-xs sm:text-sm text-[#2F2C27] leading-relaxed">
+            If your team requires an update to the submitted presentation, email the updated PPT along with your <strong>Registration ID</strong>, <strong>Team Name</strong>, <strong>Team Leader Email</strong>, and a brief reason for the update to{' '}
+            <a
+              href="mailto:awssbgchandigarhuniversity@gmail.com?subject=HACKNOVA%202027%20-%20Updated%20Round%201%20PPT%20Request"
+              className="font-semibold text-[#0A0A0C] underline decoration-[#E8491D] underline-offset-2 hover:text-[#E8491D] break-all"
+            >
+              awssbgchandigarhuniversity@gmail.com
+            </a>
+            .
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-3 pt-1">
+          <Link href="/innovation-challenge-2027" className="hn-btn-outline-light">
+            Back to Event Page
+          </Link>
+          <button type="button" onClick={() => window.print()} className="hn-btn-outline-light">
+            Print Receipt
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -513,31 +645,12 @@ function Round1PptUploader({
       </div>
 
       <p className="text-sm text-[#4A463F] leading-relaxed">
-        Upload a <strong className="text-[#0A0A0C]">PPT, PPTX, or PDF</strong> (max {maxFileSizeMb}&nbsp;MB) covering Problem Statement, Proposed Solution, Innovation &amp; Uniqueness, Technology Stack, Implementation Approach, and Expected Impact.
+        Upload a <strong className="text-[#0A0A0C]">PPT, PPTX, or PDF</strong> (max {maxFileSizeMb}&nbsp;MB) covering Problem Statement, Proposed Solution, Innovation &amp; Uniqueness, Technology Stack, Implementation Approach, and Expected Impact. <strong className="text-[#0A0A0C]">Note:</strong> submissions are permanently locked once uploaded.
       </p>
-
-      {uploadedFileName && (
-        <div className="border border-emerald-700/30 bg-emerald-50 px-4 py-3 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            Submitted deck: <strong className="hn-mono">{uploadedFileName}</strong>
-          </span>
-          {uploadedAt && (
-            <span className="hn-mono text-[11px] text-emerald-800/80">
-              {new Date(uploadedAt).toLocaleString()}
-            </span>
-          )}
-        </div>
-      )}
 
       {!submissionsOpen && (
         <div className="border-l-2 border-amber-600 bg-amber-50 px-4 py-3 text-xs text-amber-900">
           Round 01 PPT submissions are currently closed by the organizers.
-        </div>
-      )}
-
-      {locked && (
-        <div className="border-l-2 border-[#E8491D] bg-[#E8491D]/10 px-4 py-3 text-xs text-[#0A0A0C]">
-          This submission has been evaluated and locked from further replacement.
         </div>
       )}
 
@@ -1713,7 +1826,9 @@ export default function Ic27RegistrationClient() {
                   </div>
 
                   <p className="text-xs sm:text-sm text-[#4A463F] leading-relaxed">
-                    A confirmation email has been dispatched to the Team Leader. Upload your Round 01 presentation deck below — only shortlisted teams advance to Round 02 (Final Round).
+                    {confirmation.round1Status !== 'NOT_SUBMITTED' || confirmation.pptFileName
+                      ? 'A confirmation email has been dispatched to the Team Leader. Your Round 01 presentation has been submitted and permanently locked below.'
+                      : 'A confirmation email has been dispatched to the Team Leader. Upload your Round 01 presentation deck below — only shortlisted teams advance to Round 02 (Final Round).'}
                   </p>
 
                   <div className="flex flex-wrap gap-3">
@@ -1731,14 +1846,21 @@ export default function Ic27RegistrationClient() {
                   registrationId={session?.registrationId}
                   initialCode={confirmation.registrationCode}
                   initialFileName={confirmation.pptFileName}
+                  initialProjectTitle={confirmation.projectTitle}
                   initialSubmittedAt={confirmation.pptSubmittedAt}
                   initialRound1Status={confirmation.round1Status}
                   maxFileSizeMb={pptMaxFileSizeMb}
                   submissionsOpen={pptSubmissionsOpen}
-                  onUploaded={(fn, ts, st) => {
+                  onUploaded={(fn, ts, st, pt) => {
                     setConfirmation((prev) =>
                       prev
-                        ? { ...prev, pptFileName: fn, pptSubmittedAt: ts, round1Status: st as PublicConfirmationView['round1Status'] }
+                        ? {
+                            ...prev,
+                            pptFileName: fn,
+                            pptSubmittedAt: ts,
+                            round1Status: st as PublicConfirmationView['round1Status'],
+                            projectTitle: pt || prev.projectTitle,
+                          }
                         : prev
                     );
                   }}
