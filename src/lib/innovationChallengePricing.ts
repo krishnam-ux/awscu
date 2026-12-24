@@ -175,6 +175,19 @@ export function getRazorpayServerConfig(): RazorpayServerConfig {
   const isLiveKey = keyId.startsWith('rzp_live_');
   const isTestKey = keyId.startsWith('rzp_test_');
 
+  // Reject all unrecognized Key ID prefixes — never treat unknown prefixes as LIVE
+  if (!isTestKey && !isLiveKey) {
+    return {
+      keyId: null,
+      keySecret: null,
+      webhookSecret,
+      isConfigured: false,
+      mode: 'UNCONFIGURED',
+      liveExplicitlyApproved: false,
+      canTransact: false,
+    };
+  }
+
   if (isLiveKey && !liveExplicitlyApproved) {
     return {
       keyId,

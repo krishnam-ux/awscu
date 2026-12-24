@@ -105,6 +105,12 @@ interface InternalConfigView {
   gatewayMode: 'SANDBOX' | 'LIVE' | 'UNCONFIGURED';
   gatewayCanTransact: boolean;
   liveExplicitlyApproved: boolean;
+  databaseStatus?: {
+    mode: 'postgres' | 'memory' | 'json' | 'unconfigured';
+    configured: boolean;
+    poolerMode: 'transaction' | 'session' | 'direct' | 'local' | 'none';
+    isNeonFallback: false;
+  };
 }
 
 const STATUS_BADGE: Record<string, string> = {
@@ -135,6 +141,8 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [autoSync, setAutoSync] = useState(true);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const [registrations, setRegistrations] = useState<AdminRegistrationRow[]>([]);
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
@@ -219,32 +227,42 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
     return params.toString();
   }, [search, statusFilter, themeFilter, teamSizeFilter, round1Filter, round2Filter]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/admin/innovation-challenge-2027?${buildQueryString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Failed to load HACKNOVA 2027 data.');
-        return;
+  const fetchAdminSnapshot = useCallback(
+    async (silent: boolean) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await fetch(`/api/admin/innovation-challenge-2027?${buildQueryString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (!silent) setError(data.error || 'Failed to load HACKNOVA 2027 data.');
+          return;
+        }
+        setError(null);
+        setRegistrations(data.registrations || []);
+        setCoupons(data.coupons || []);
+        setAwsStatus(data.awsIntegrationStatus || null);
+        setSummary(data.summary || null);
+        setAuditLogs(data.auditLogs || []);
+        setInternalConfig(data.internalConfig || null);
+        setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+        if (data.settings && !silent) applySettingsToDrafts(data.settings);
+        else if (data.settings && !settings) applySettingsToDrafts(data.settings);
+      } catch {
+        if (!silent) setError('Network error loading HACKNOVA 2027 records.');
+      } finally {
+        if (!silent) setLoading(false);
       }
-      setRegistrations(data.registrations || []);
-      setCoupons(data.coupons || []);
-      setAwsStatus(data.awsIntegrationStatus || null);
-      setSummary(data.summary || null);
-      setAuditLogs(data.auditLogs || []);
-      setInternalConfig(data.internalConfig || null);
-      if (data.settings) applySettingsToDrafts(data.settings);
-    } catch {
-      setError('Network error loading HACKNOVA 2027 records.');
-    } finally {
-      setLoading(false);
-    }
-  }, [token, buildQueryString, applySettingsToDrafts]);
+    },
+    [token, buildQueryString, applySettingsToDrafts, settings]
+  );
+
+  const loadData = useCallback(async () => {
+    setError(null);
+    await fetchAdminSnapshot(false);
+  }, [fetchAdminSnapshot]);
 
   useEffect(() => {
     let active = true;
@@ -266,6 +284,7 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
         setSummary(data.summary || null);
         setAuditLogs(data.auditLogs || []);
         setInternalConfig(data.internalConfig || null);
+        setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
         if (data.settings) applySettingsToDrafts(data.settings);
       })
       .catch(() => {
@@ -279,6 +298,17 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
       active = false;
     };
   }, [token, buildQueryString, applySettingsToDrafts]);
+
+  // Secure server-side polling every 10s so new student registrations appear automatically
+  useEffect(() => {
+    if (!autoSync) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (selectedReg) return;
+      void fetchAdminSnapshot(true);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [autoSync, selectedReg, fetchAdminSnapshot]);
 
   function openManageModal(r: AdminRegistrationRow) {
     setSelectedReg(r);
@@ -638,6 +668,17 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           </button>
           <button
             type="button"
+            onClick={() => setAutoSync((v) => !v)}
+            className={`px-3 py-2 rounded border text-xs font-semibold cursor-pointer ${
+              autoSync
+                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                : 'border-slate-600 text-slate-300 hover:border-slate-400'
+            }`}
+          >
+            {autoSync ? '● Auto-sync (10s)' : 'Auto-sync Off'}
+          </button>
+          <button
+            type="button"
             onClick={loadData}
             className="px-3 py-2 rounded border border-slate-600 hover:border-slate-400 text-xs font-semibold text-slate-100 cursor-pointer"
           >
@@ -695,6 +736,27 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                 {internalConfig.gatewayMode} {internalConfig.gatewayCanTransact ? '(Active)' : '(Inactive)'}
               </span>
             </span>
+            {internalConfig.databaseStatus && (
+              <span>
+                <strong>IC27 DB:</strong>{' '}
+                <span
+                  className={
+                    internalConfig.databaseStatus.mode === 'postgres'
+                      ? 'text-emerald-700 font-semibold'
+                      : 'text-amber-700 font-semibold'
+                  }
+                >
+                  {internalConfig.databaseStatus.mode === 'postgres'
+                    ? `Dedicated Postgres (${internalConfig.databaseStatus.poolerMode})`
+                    : internalConfig.databaseStatus.mode.toUpperCase()}
+                </span>
+              </span>
+            )}
+            {lastSyncedAt && (
+              <span className="text-slate-500">
+                Synced: <strong className="text-slate-700 font-mono">{lastSyncedAt}</strong>
+              </span>
+            )}
             {summary && (
               <span>
                 <strong>Revenue:</strong>{' '}
@@ -763,7 +825,7 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
           <div className="p-4 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
             <input
               type="text"
-              placeholder="Search team, ID, email..."
+              placeholder="Search team, ID, name, email, phone, college, or order ID..."
               className="lg:col-span-2 px-3 py-2 border border-slate-300 rounded text-xs focus:outline-none focus:border-[#FF9900]"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -867,12 +929,20 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                     return (
                       <tr key={r.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                          {r.registrationCode || <span className="text-slate-400">Pending</span>}
+                          <div>{r.registrationCode || <span className="text-slate-400">Pending</span>}</div>
+                          <div className="text-[10px] font-sans font-normal text-slate-500 mt-0.5">
+                            {new Date(r.createdAt).toLocaleString([], {
+                              month: 'short',
+                              day: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
                         </td>
                         <td className="px-3.5 py-3">
                           <div className="font-bold text-slate-900">{r.teamName}</div>
                           <div className="text-[11px] text-slate-500">
-                            {themeName} · {r.participants[0]?.email || ''}
+                            {themeName} · {r.participants[0]?.fullName || ''} ({r.participants[0]?.email || ''})
                           </div>
                         </td>
                         <td className="px-3.5 py-3 whitespace-nowrap">
@@ -889,9 +959,21 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                               ₹0 · {r.approvedDomainMatchCount}/{size}
                             </span>
                           ) : r.internalFeeTier === 'EXTERNAL_STANDARD_FEE' ? (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-orange-100 text-orange-800">
-                              ₹{r.feeAmountInr} · {r.paymentStatus}
-                            </span>
+                            <div>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-orange-100 text-orange-800">
+                                ₹{r.feeAmountInr} · {r.paymentStatus}
+                              </span>
+                              {r.couponCode && r.discountAmountInr > 0 && (
+                                <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">
+                                  {r.couponCode} (−₹{r.discountAmountInr})
+                                </div>
+                              )}
+                              {(r.latestGatewayPaymentId || r.latestGatewayOrderId) && (
+                                <div className="text-[9px] font-mono text-slate-500 mt-0.5">
+                                  {r.latestGatewayPaymentId || r.latestGatewayOrderId}
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-slate-400 text-[10px]">Uncomputed</span>
                           )}

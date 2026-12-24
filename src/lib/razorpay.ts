@@ -49,6 +49,18 @@ export function getRazorpayCredentials(): {
   const isTest = keyId.startsWith('rzp_test_');
   const isLive = keyId.startsWith('rzp_live_');
 
+  // Reject all unrecognized Key ID prefixes — never default unknown values to LIVE
+  if (!isTest && !isLive) {
+    return {
+      keyId: null,
+      keySecret: null,
+      webhookSecret,
+      mode: 'UNCONFIGURED',
+      liveApproved: false,
+      canCreateOrders: false,
+    };
+  }
+
   if (isLive && !liveApproved) {
     return {
       keyId,
@@ -76,7 +88,7 @@ export function getRazorpayClient(): Razorpay {
   const creds = getRazorpayCredentials();
   if (!creds.keyId || !creds.keySecret) {
     throw new RazorpayConfigError(
-      'Razorpay credentials are missing. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in environment variables.',
+      'Razorpay credentials are missing or RAZORPAY_KEY_ID has an unrecognized prefix (expected rzp_test_ or rzp_live_).',
       401
     );
   }

@@ -1,9 +1,14 @@
-import { sql, readJsonFile, writeJsonFile, withCollectionLock } from '@/lib/db';
+import crypto from 'crypto';
+import postgres from 'postgres';
+import { readJsonFile, writeJsonFile, withCollectionLock } from '@/lib/db';
 import type {
   AwsAssetMeta,
   AwsServiceEntry,
   CouponRecord,
   EmailOtpRecord,
+  EmailOutboxRecord,
+  EmailOutboxStatus,
+  EmailOutboxType,
   InnovationChallengeSettings,
   InnovationParticipant,
   InnovationRegistration,
@@ -25,6 +30,7 @@ const FILES = {
   registrations: 'ic27_registrations.json',
   otps: 'ic27_email_otps.json',
   payments: 'ic27_payment_transactions.json',
+  outbox: 'ic27_email_outbox.json',
   submissions: 'ic27_round1_submissions.json',
   coupons: 'ic27_coupons.json',
   audit: 'ic27_audit_logs.json',
@@ -45,6 +51,7 @@ interface MemoryStore {
   registrations: InnovationRegistration[];
   otps: EmailOtpRecord[];
   payments: PaymentTransactionRecord[];
+  emailOutbox: EmailOutboxRecord[];
   submissions: Round1SubmissionRecord[];
   coupons: CouponRecord[];
   auditLogs: RegistrationAuditLog[];
@@ -94,6 +101,7 @@ function createEmptyMemoryStore(): MemoryStore {
     registrations: [],
     otps: [],
     payments: [],
+    emailOutbox: [],
     submissions: [],
     coupons: defaultCoupons(),
     auditLogs: [],
@@ -113,16 +121,136 @@ export function resetInnovationChallengeMemoryStore(): void {
   memoryStore = createEmptyMemoryStore();
 }
 
+// =============================================================================
+// Dedicated HACKNOVA 2027 PostgreSQL Connection (IC27_DATABASE_URL ONLY)
+// Never falls back to shared Neon DATABASE_URL / POSTGRES_URL.
+// =============================================================================
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let ic27SqlClient: any = null;
+let initializedIc27Url: string | null = null;
+let initializedPoolerMode: 'transaction' | 'session' | 'direct' | 'local' | 'none' = 'none';
+let schemaEnsured = false;
+
+function getRawIc27DatabaseUrl(): string | null {
+  const raw = process.env.IC27_DATABASE_URL?.trim() || '';
+  if (!raw || raw === '[SENSITIVE]') return null;
+  return raw;
+}
+
+function classifyIc27PoolerMode(rawUrl: string): 'transaction' | 'session' | 'direct' | 'local' {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  const port = parsed.port || '5432';
+  if (host === 'localhost' || host === '127.0.0.1' || rawUrl.includes('sslmode=disable')) {
+    return 'local';
+  }
+  if (port === '6543') {
+    return 'transaction';
+  }
+  if (host.endsWith('.pooler.supabase.com')) {
+    return 'session';
+  }
+  return 'direct';
+}
+
+export function getIc27DatabaseStatus(): {
+  mode: 'postgres' | 'memory' | 'json' | 'unconfigured';
+  configured: boolean;
+  poolerMode: 'transaction' | 'session' | 'direct' | 'local' | 'none';
+  isNeonFallback: false;
+} {
+  if (memoryModeEnabled) {
+    return { mode: 'memory', configured: true, poolerMode: 'none', isNeonFallback: false };
+  }
+  if (process.env.IC27_STORAGE_MODE === 'json') {
+    return { mode: 'json', configured: true, poolerMode: 'none', isNeonFallback: false };
+  }
+  const raw = getRawIc27DatabaseUrl();
+  if (!raw) {
+    return { mode: 'unconfigured', configured: false, poolerMode: 'none', isNeonFallback: false };
+  }
+  try {
+    return {
+      mode: 'postgres',
+      configured: true,
+      poolerMode: classifyIc27PoolerMode(raw),
+      isNeonFallback: false,
+    };
+  } catch {
+    return { mode: 'unconfigured', configured: false, poolerMode: 'none', isNeonFallback: false };
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function getIc27Sql(): any {
+  const raw = getRawIc27DatabaseUrl();
+  if (!raw) {
+    throw new Error(
+      'IC27_DATABASE_URL is not configured for HACKNOVA 2027. Refusing to fall back to shared Neon database.'
+    );
+  }
+  if (ic27SqlClient && initializedIc27Url === raw) {
+    return ic27SqlClient;
+  }
+  const poolerMode = classifyIc27PoolerMode(raw);
+  const isLocal = poolerMode === 'local';
+  const isTransactionPooler = poolerMode === 'transaction';
+
+  ic27SqlClient = postgres(raw, {
+    ssl: isLocal ? false : 'require',
+    max: 3,
+    idle_timeout: 20,
+    connect_timeout: 15,
+    prepare: isTransactionPooler ? false : true,
+  });
+  initializedIc27Url = raw;
+  initializedPoolerMode = poolerMode;
+  schemaEnsured = false;
+  return ic27SqlClient;
+}
+
+export async function closeIc27Database(): Promise<void> {
+  if (ic27SqlClient) {
+    const client = ic27SqlClient;
+    ic27SqlClient = null;
+    initializedIc27Url = null;
+    initializedPoolerMode = 'none';
+    schemaEnsured = false;
+    await client.end({ timeout: 5 });
+  }
+}
+
 function shouldUsePostgres(): boolean {
   if (memoryModeEnabled) return false;
   if (process.env.IC27_STORAGE_MODE === 'json') return false;
-  return Boolean(sql);
+  if (getRawIc27DatabaseUrl()) return true;
+  if (process.env.VERCEL === '1' || process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'IC27_DATABASE_URL is required for HACKNOVA 2027 in production. Refusing to fall back to Neon or read-only JSON.'
+    );
+  }
+  return false;
 }
 
-let schemaEnsured = false;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function getIc27Postgres(): Promise<any> {
+  const sql = getIc27Sql();
+  const skipRuntimeSchema =
+    process.env.IC27_SKIP_RUNTIME_SCHEMA === 'true' ||
+    (process.env.VERCEL === '1' && process.env.NODE_ENV === 'production');
+  if (!skipRuntimeSchema && !schemaEnsured) {
+    await ensureIc27Schema();
+  }
+  return sql;
+}
+
+export function getIc27PoolerMode(): string {
+  return initializedPoolerMode;
+}
 
 export async function ensureIc27Schema(): Promise<void> {
   if (!shouldUsePostgres() || schemaEnsured) return;
+  const sql = getIc27Sql();
   await sql`
     CREATE TABLE IF NOT EXISTS ic27_settings (
       id VARCHAR(64) PRIMARY KEY,
@@ -633,6 +761,7 @@ function mapPaymentRow(row: Record<string, unknown>): PaymentTransactionRecord {
     failureCode: row.failure_code ? String(row.failure_code) : null,
     failureDescription: row.failure_description ? String(row.failure_description) : null,
     webhookEventId: row.webhook_event_id ? String(row.webhook_event_id) : null,
+    checkoutVerifiedAt: toIsoNullable(row.checkout_verified_at),
     webhookVerifiedAt: toIsoNullable(row.webhook_verified_at),
     rawPayloadMeta:
       row.raw_payload_meta && typeof row.raw_payload_meta === 'object'
@@ -641,6 +770,29 @@ function mapPaymentRow(row: Record<string, unknown>): PaymentTransactionRecord {
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
+}
+
+function mapEmailOutboxRow(row: Record<string, unknown>): EmailOutboxRecord {
+  return {
+    id: String(row.id),
+    idempotencyKey: String(row.idempotency_key),
+    registrationId: String(row.registration_id),
+    paymentOrderId: row.payment_order_id ? String(row.payment_order_id) : null,
+    emailType: row.email_type as EmailOutboxType,
+    status: row.status as EmailOutboxStatus,
+    attempts: Number(row.attempts || 0),
+    maxAttempts: Number(row.max_attempts || 5),
+    nextAttemptAt: toIso(row.next_attempt_at),
+    lockedAt: toIsoNullable(row.locked_at),
+    sentAt: toIsoNullable(row.sent_at),
+    lastError: row.last_error ? String(row.last_error) : null,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+function makeOutboxId(): string {
+  return `ic27_outbox_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
 function mapAuditRow(row: Record<string, unknown>): RegistrationAuditLog {
@@ -670,7 +822,7 @@ export const innovationChallengeDb = {
       return clone(memoryStore.coupons);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_coupons ORDER BY code ASC`;
       return rows.map(mapCouponRow);
     }
@@ -707,7 +859,7 @@ export const innovationChallengeDb = {
       return clone(clean);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_coupons (
           code, discount_inr, active, usage_limit, used_count, description, updated_at, updated_by
@@ -748,7 +900,7 @@ export const innovationChallengeDb = {
       return;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         UPDATE ic27_coupons
         SET used_count = used_count + 1, updated_at = CURRENT_TIMESTAMP
@@ -772,7 +924,7 @@ export const innovationChallengeDb = {
       return clone(memoryStore.settings);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_settings WHERE id = 'default' LIMIT 1`;
       if (rows.length > 0) {
         const d = defaultSettings();
@@ -890,7 +1042,7 @@ export const innovationChallengeDb = {
       return clone(next);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_settings (
           id, registration_open, ppt_submissions_open, ppt_max_file_size_mb,
@@ -934,7 +1086,7 @@ export const innovationChallengeDb = {
       return formatRegistrationCode(memoryStore.counter);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         INSERT INTO ic27_counters (name, last_value, updated_at)
         VALUES ('registration_code', 1, CURRENT_TIMESTAMP)
@@ -964,7 +1116,7 @@ export const innovationChallengeDb = {
       return clone(reg);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql.begin(async (tx: typeof sql) => {
         await tx`
           INSERT INTO ic27_registrations (
@@ -1109,7 +1261,7 @@ export const innovationChallengeDb = {
       return found ? clone(found) : null;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_registrations WHERE id = ${id} LIMIT 1`;
       if (rows.length === 0) return null;
       const pRows = await sql`SELECT * FROM ic27_participants WHERE registration_id = ${id} ORDER BY slot ASC`;
@@ -1130,7 +1282,7 @@ export const innovationChallengeDb = {
       return found ? clone(found) : null;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_registrations WHERE UPPER(registration_code) = ${clean} LIMIT 1
       `;
@@ -1152,7 +1304,7 @@ export const innovationChallengeDb = {
       return clone(sub);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_round1_submissions (
           id, registration_id, registration_code, project_title, project_description, github_url, demo_url,
@@ -1237,7 +1389,7 @@ export const innovationChallengeDb = {
         : { ...clone(found), storageDataBase64: '', awsArchitectureDataBase64: '', awsEvidenceDataBase64: '' };
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = includeData
         ? await sql`SELECT * FROM ic27_round1_submissions WHERE registration_id = ${registrationId} LIMIT 1`
         : await sql`
@@ -1305,7 +1457,7 @@ export const innovationChallengeDb = {
       return memoryStore.submissions.map((s) => stripData(clone(s)));
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT id, registration_id, registration_code, project_title, project_description, github_url, demo_url,
                aws_services, aws_service_purposes, aws_integration_explanation, aws_documentation, aws_documentation_url,
@@ -1330,7 +1482,7 @@ export const innovationChallengeDb = {
       );
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_registrations ORDER BY created_at DESC`;
       if (rows.length === 0) return [];
       const pRows = await sql`SELECT * FROM ic27_participants ORDER BY slot ASC`;
@@ -1388,7 +1540,7 @@ export const innovationChallengeDb = {
       return clone(otp);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_email_otps (
           id, registration_id, participant_slot, email, otp_hash, otp_salt,
@@ -1434,7 +1586,7 @@ export const innovationChallengeDb = {
       return;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         UPDATE ic27_email_otps
         SET invalidated_at = ${now}
@@ -1472,7 +1624,7 @@ export const innovationChallengeDb = {
       return matches[0] ? clone(matches[0]) : null;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_email_otps
         WHERE registration_id = ${registrationId} AND participant_slot = ${participantSlot}
@@ -1497,7 +1649,7 @@ export const innovationChallengeDb = {
       );
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_email_otps
         WHERE registration_id = ${registrationId}
@@ -1519,18 +1671,18 @@ export const innovationChallengeDb = {
       return clone(txRecord);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_payment_transactions (
           id, registration_id, idempotency_key, gateway, gateway_order_id, gateway_payment_id,
           gateway_signature, amount_paise, currency, status, failure_code, failure_description,
-          webhook_event_id, webhook_verified_at, raw_payload_meta, created_at, updated_at
+          webhook_event_id, checkout_verified_at, webhook_verified_at, raw_payload_meta, created_at, updated_at
         ) VALUES (
           ${txRecord.id}, ${txRecord.registrationId}, ${txRecord.idempotencyKey}, ${txRecord.gateway},
           ${txRecord.gatewayOrderId}, ${txRecord.gatewayPaymentId}, ${txRecord.gatewaySignature},
           ${txRecord.amountPaise}, ${txRecord.currency}, ${txRecord.status}, ${txRecord.failureCode},
-          ${txRecord.failureDescription}, ${txRecord.webhookEventId}, ${txRecord.webhookVerifiedAt},
-          ${sql.json(txRecord.rawPayloadMeta)}, ${txRecord.createdAt}, ${txRecord.updatedAt}
+          ${txRecord.failureDescription}, ${txRecord.webhookEventId}, ${txRecord.checkoutVerifiedAt ?? null},
+          ${txRecord.webhookVerifiedAt}, ${sql.json(txRecord.rawPayloadMeta)}, ${txRecord.createdAt}, ${txRecord.updatedAt}
         )
         ON CONFLICT (id) DO UPDATE SET
           gateway_payment_id = COALESCE(EXCLUDED.gateway_payment_id, ic27_payment_transactions.gateway_payment_id),
@@ -1539,6 +1691,7 @@ export const innovationChallengeDb = {
           failure_code = EXCLUDED.failure_code,
           failure_description = EXCLUDED.failure_description,
           webhook_event_id = COALESCE(EXCLUDED.webhook_event_id, ic27_payment_transactions.webhook_event_id),
+          checkout_verified_at = COALESCE(EXCLUDED.checkout_verified_at, ic27_payment_transactions.checkout_verified_at),
           webhook_verified_at = COALESCE(EXCLUDED.webhook_verified_at, ic27_payment_transactions.webhook_verified_at),
           raw_payload_meta = EXCLUDED.raw_payload_meta,
           updated_at = EXCLUDED.updated_at
@@ -1561,7 +1714,7 @@ export const innovationChallengeDb = {
       return found ? clone(found) : null;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_payment_transactions WHERE gateway_order_id = ${orderId} LIMIT 1
       `;
@@ -1577,7 +1730,7 @@ export const innovationChallengeDb = {
       return found ? clone(found) : null;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_payment_transactions WHERE idempotency_key = ${key} LIMIT 1
       `;
@@ -1596,7 +1749,7 @@ export const innovationChallengeDb = {
       );
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`
         SELECT * FROM ic27_payment_transactions
         WHERE registration_id = ${registrationId}
@@ -1615,11 +1768,704 @@ export const innovationChallengeDb = {
       return clone(memoryStore.payments);
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = await sql`SELECT * FROM ic27_payment_transactions ORDER BY created_at DESC`;
       return rows.map(mapPaymentRow);
     }
     return readJsonFile<PaymentTransactionRecord[]>(FILES.payments, []);
+  },
+
+  /**
+   * Atomically claims payment capture, confirms the registration, increments coupon
+   * usage ONCE (when applicable), and inserts transactional email outbox entries
+   * inside a single database transaction. Safe under concurrent checkout + webhook races.
+   *
+   * Never sets webhookVerifiedAt from checkout verification or vice-versa.
+   */
+  async confirmPaymentAtomically(params: {
+    orderId: string;
+    registrationId: string;
+    paymentId: string | null;
+    signature: string | null;
+    verifiedVia: 'CHECKOUT' | 'WEBHOOK';
+    verifiedAt: string;
+    webhookEventId?: string | null;
+    rawPayloadMeta?: Record<string, unknown>;
+  }): Promise<{
+    claimed: boolean;
+    payment: PaymentTransactionRecord | null;
+    registration: InnovationRegistration | null;
+    couponIncremented: boolean;
+    outboxIds: string[];
+  }> {
+    const isCheckout = params.verifiedVia === 'CHECKOUT';
+    const checkoutTs = isCheckout ? params.verifiedAt : null;
+    const webhookTs = isCheckout ? null : params.verifiedAt;
+    const eventId = !isCheckout ? params.webhookEventId || null : null;
+
+    const buildOutboxEntries = (regId: string): EmailOutboxRecord[] => {
+      const types: EmailOutboxType[] = ['REGISTRATION_CONFIRMATION', 'PAYMENT_RECEIPT'];
+      return types.map((emailType) => ({
+        id: makeOutboxId(),
+        idempotencyKey: `${regId}|${emailType}`,
+        registrationId: regId,
+        paymentOrderId: params.orderId,
+        emailType,
+        status: 'PENDING',
+        attempts: 0,
+        maxAttempts: 5,
+        nextAttemptAt: params.verifiedAt,
+        lockedAt: null,
+        sentAt: null,
+        lastError: null,
+        createdAt: params.verifiedAt,
+        updatedAt: params.verifiedAt,
+      }));
+    };
+
+    if (memoryModeEnabled) {
+      // Synchronous check-and-mutate: atomic under JS single-thread event loop
+      const payment = memoryStore.payments.find(
+        (p) => p.gatewayOrderId === params.orderId && p.registrationId === params.registrationId
+      );
+      if (!payment) {
+        return { claimed: false, payment: null, registration: null, couponIncremented: false, outboxIds: [] };
+      }
+      const reg = memoryStore.registrations.find((r) => r.id === params.registrationId);
+      if (!reg) {
+        return {
+          claimed: false,
+          payment: clone(payment),
+          registration: null,
+          couponIncremented: false,
+          outboxIds: [],
+        };
+      }
+
+      if (payment.status === 'CAPTURED') {
+        if (isCheckout && !payment.checkoutVerifiedAt) {
+          payment.checkoutVerifiedAt = params.verifiedAt;
+        }
+        if (!isCheckout && !payment.webhookVerifiedAt) {
+          payment.webhookVerifiedAt = params.verifiedAt;
+        }
+        if (eventId && !payment.webhookEventId) {
+          payment.webhookEventId = eventId;
+        }
+        if (params.paymentId && !payment.gatewayPaymentId) {
+          payment.gatewayPaymentId = params.paymentId;
+        }
+        payment.updatedAt = params.verifiedAt;
+        return {
+          claimed: false,
+          payment: clone(payment),
+          registration: clone(reg),
+          couponIncremented: false,
+          outboxIds: [],
+        };
+      }
+
+      payment.status = 'CAPTURED';
+      payment.gatewayPaymentId = params.paymentId || payment.gatewayPaymentId;
+      payment.gatewaySignature = params.signature || payment.gatewaySignature;
+      if (isCheckout) {
+        payment.checkoutVerifiedAt = payment.checkoutVerifiedAt || params.verifiedAt;
+      } else {
+        payment.webhookVerifiedAt = payment.webhookVerifiedAt || params.verifiedAt;
+        if (eventId) payment.webhookEventId = eventId;
+      }
+      if (params.rawPayloadMeta) {
+        payment.rawPayloadMeta = { ...payment.rawPayloadMeta, ...params.rawPayloadMeta };
+      }
+      payment.updatedAt = params.verifiedAt;
+
+      reg.status = 'CONFIRMED';
+      reg.paymentStatus = 'CAPTURED';
+      reg.latestGatewayPaymentId = payment.gatewayPaymentId;
+      reg.confirmedAt = reg.confirmedAt || params.verifiedAt;
+      reg.updatedAt = params.verifiedAt;
+
+      let couponIncremented = false;
+      if (reg.couponCode && reg.discountAmountInr > 0) {
+        const couponCodeUpper = reg.couponCode.trim().toUpperCase();
+        const coupon = memoryStore.coupons.find((c) => c.code.toUpperCase() === couponCodeUpper);
+        if (coupon) {
+          coupon.usedCount += 1;
+          coupon.updatedAt = params.verifiedAt;
+          couponIncremented = true;
+        }
+      }
+
+      const outboxIds: string[] = [];
+      for (const entry of buildOutboxEntries(reg.id)) {
+        const existing = memoryStore.emailOutbox.find((e) => e.idempotencyKey === entry.idempotencyKey);
+        if (!existing) {
+          memoryStore.emailOutbox.push(entry);
+          outboxIds.push(entry.id);
+        }
+      }
+
+      return {
+        claimed: true,
+        payment: clone(payment),
+        registration: clone(reg),
+        couponIncremented,
+        outboxIds,
+      };
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      return sql.begin(async (tx: typeof sql) => {
+        const metaJson = params.rawPayloadMeta ? sql.json(params.rawPayloadMeta) : null;
+        const claimedRows = await tx`
+          UPDATE ic27_payment_transactions
+          SET status = 'CAPTURED',
+              gateway_payment_id = COALESCE(${params.paymentId}, gateway_payment_id),
+              gateway_signature = COALESCE(${params.signature}, gateway_signature),
+              checkout_verified_at = COALESCE(checkout_verified_at, ${checkoutTs}),
+              webhook_verified_at = COALESCE(webhook_verified_at, ${webhookTs}),
+              webhook_event_id = COALESCE(${eventId}, webhook_event_id),
+              raw_payload_meta = CASE
+                WHEN ${metaJson}::jsonb IS NULL THEN raw_payload_meta
+                ELSE COALESCE(raw_payload_meta, '{}'::jsonb) || ${metaJson}::jsonb
+              END,
+              updated_at = ${params.verifiedAt}
+          WHERE gateway_order_id = ${params.orderId}
+            AND registration_id = ${params.registrationId}
+            AND status <> 'CAPTURED'
+          RETURNING *
+        `;
+
+        if (claimedRows.length === 0) {
+          // Already captured or order missing — backfill only the missing verification channel timestamp
+          const updatedExisting = await tx`
+            UPDATE ic27_payment_transactions
+            SET checkout_verified_at = COALESCE(checkout_verified_at, ${checkoutTs}),
+                webhook_verified_at = COALESCE(webhook_verified_at, ${webhookTs}),
+                webhook_event_id = COALESCE(webhook_event_id, ${eventId}),
+                gateway_payment_id = COALESCE(gateway_payment_id, ${params.paymentId}),
+                updated_at = ${params.verifiedAt}
+            WHERE gateway_order_id = ${params.orderId}
+              AND registration_id = ${params.registrationId}
+            RETURNING *
+          `;
+          if (updatedExisting.length === 0) {
+            return {
+              claimed: false,
+              payment: null,
+              registration: null,
+              couponIncremented: false,
+              outboxIds: [],
+            };
+          }
+          const regRows = await tx`
+            SELECT * FROM ic27_registrations WHERE id = ${params.registrationId} LIMIT 1
+          `;
+          if (regRows.length === 0) {
+            return {
+              claimed: false,
+              payment: mapPaymentRow(updatedExisting[0]),
+              registration: null,
+              couponIncremented: false,
+              outboxIds: [],
+            };
+          }
+          const pRows = await tx`
+            SELECT * FROM ic27_participants WHERE registration_id = ${params.registrationId} ORDER BY slot ASC
+          `;
+          return {
+            claimed: false,
+            payment: mapPaymentRow(updatedExisting[0]),
+            registration: mapRegistrationRow(regRows[0], pRows.map(mapParticipantRow)),
+            couponIncremented: false,
+            outboxIds: [],
+          };
+        }
+
+        const claimedPayment = mapPaymentRow(claimedRows[0]);
+        const regRows = await tx`
+          UPDATE ic27_registrations
+          SET status = 'CONFIRMED',
+              payment_status = 'CAPTURED',
+              latest_gateway_payment_id = COALESCE(${claimedPayment.gatewayPaymentId}, latest_gateway_payment_id),
+              confirmed_at = COALESCE(confirmed_at, ${params.verifiedAt}),
+              updated_at = ${params.verifiedAt}
+          WHERE id = ${params.registrationId}
+          RETURNING *
+        `;
+        if (regRows.length === 0) {
+          throw new Error(`Registration ${params.registrationId} not found during atomic payment confirmation.`);
+        }
+
+        const couponCode = regRows[0].coupon_code ? String(regRows[0].coupon_code).trim().toUpperCase() : null;
+        const discountInr = Number(regRows[0].discount_amount_inr || 0);
+        let couponIncremented = false;
+        if (couponCode && discountInr > 0) {
+          const updatedCoupons = await tx`
+            UPDATE ic27_coupons
+            SET used_count = used_count + 1,
+                updated_at = ${params.verifiedAt}
+            WHERE UPPER(code) = ${couponCode}
+            RETURNING code
+          `;
+          couponIncremented = updatedCoupons.length > 0;
+        }
+
+        const outboxIds: string[] = [];
+        for (const entry of buildOutboxEntries(params.registrationId)) {
+          const inserted = await tx`
+            INSERT INTO ic27_email_outbox (
+              id, idempotency_key, registration_id, payment_order_id, email_type,
+              status, attempts, max_attempts, next_attempt_at, created_at, updated_at
+            ) VALUES (
+              ${entry.id}, ${entry.idempotencyKey}, ${entry.registrationId}, ${entry.paymentOrderId}, ${entry.emailType},
+              'PENDING', 0, ${entry.maxAttempts}, ${entry.nextAttemptAt}, ${entry.createdAt}, ${entry.updatedAt}
+            )
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id
+          `;
+          if (inserted.length > 0) outboxIds.push(String(inserted[0].id));
+        }
+
+        const pRows = await tx`
+          SELECT * FROM ic27_participants WHERE registration_id = ${params.registrationId} ORDER BY slot ASC
+        `;
+        return {
+          claimed: true,
+          payment: claimedPayment,
+          registration: mapRegistrationRow(regRows[0], pRows.map(mapParticipantRow)),
+          couponIncremented,
+          outboxIds,
+        };
+      });
+    }
+
+    // JSON fallback: nested locks in deterministic order (payments -> registrations -> coupons -> outbox)
+    return withCollectionLock(FILES.payments, () =>
+      withCollectionLock(FILES.registrations, () =>
+        withCollectionLock(FILES.coupons, () =>
+          withCollectionLock(FILES.outbox, async () => {
+            const payments = await readJsonFile<PaymentTransactionRecord[]>(FILES.payments, []);
+            const payment = payments.find(
+              (p) => p.gatewayOrderId === params.orderId && p.registrationId === params.registrationId
+            );
+            if (!payment) {
+              return { claimed: false, payment: null, registration: null, couponIncremented: false, outboxIds: [] };
+            }
+            const regs = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+            const reg = regs.find((r) => r.id === params.registrationId);
+            if (!reg) {
+              return { claimed: false, payment, registration: null, couponIncremented: false, outboxIds: [] };
+            }
+
+            if (payment.status === 'CAPTURED') {
+              let dirty = false;
+              if (isCheckout && !payment.checkoutVerifiedAt) {
+                payment.checkoutVerifiedAt = params.verifiedAt;
+                dirty = true;
+              }
+              if (!isCheckout && !payment.webhookVerifiedAt) {
+                payment.webhookVerifiedAt = params.verifiedAt;
+                dirty = true;
+              }
+              if (eventId && !payment.webhookEventId) {
+                payment.webhookEventId = eventId;
+                dirty = true;
+              }
+              if (params.paymentId && !payment.gatewayPaymentId) {
+                payment.gatewayPaymentId = params.paymentId;
+                dirty = true;
+              }
+              if (dirty) {
+                payment.updatedAt = params.verifiedAt;
+                await writeJsonFile(FILES.payments, payments);
+              }
+              return {
+                claimed: false,
+                payment,
+                registration: normalizeLegacyRegistration(reg),
+                couponIncremented: false,
+                outboxIds: [],
+              };
+            }
+
+            payment.status = 'CAPTURED';
+            payment.gatewayPaymentId = params.paymentId || payment.gatewayPaymentId;
+            payment.gatewaySignature = params.signature || payment.gatewaySignature;
+            if (isCheckout) {
+              payment.checkoutVerifiedAt = payment.checkoutVerifiedAt || params.verifiedAt;
+            } else {
+              payment.webhookVerifiedAt = payment.webhookVerifiedAt || params.verifiedAt;
+              if (eventId) payment.webhookEventId = eventId;
+            }
+            if (params.rawPayloadMeta) {
+              payment.rawPayloadMeta = { ...payment.rawPayloadMeta, ...params.rawPayloadMeta };
+            }
+            payment.updatedAt = params.verifiedAt;
+
+            reg.status = 'CONFIRMED';
+            reg.paymentStatus = 'CAPTURED';
+            reg.latestGatewayPaymentId = payment.gatewayPaymentId;
+            reg.confirmedAt = reg.confirmedAt || params.verifiedAt;
+            reg.updatedAt = params.verifiedAt;
+
+            let couponIncremented = false;
+            if (reg.couponCode && reg.discountAmountInr > 0) {
+              const coupons = await readJsonFile<CouponRecord[]>(FILES.coupons, defaultCoupons());
+              const couponCodeUpper = reg.couponCode.trim().toUpperCase();
+              const coupon = coupons.find((c) => c.code.toUpperCase() === couponCodeUpper);
+              if (coupon) {
+                coupon.usedCount += 1;
+                coupon.updatedAt = params.verifiedAt;
+                await writeJsonFile(FILES.coupons, coupons);
+                couponIncremented = true;
+              }
+            }
+
+            const outbox = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+            const outboxIds: string[] = [];
+            for (const entry of buildOutboxEntries(reg.id)) {
+              if (!outbox.some((e) => e.idempotencyKey === entry.idempotencyKey)) {
+                outbox.push(entry);
+                outboxIds.push(entry.id);
+              }
+            }
+
+            await writeJsonFile(FILES.payments, payments);
+            await writeJsonFile(FILES.registrations, regs);
+            await writeJsonFile(FILES.outbox, outbox);
+
+            return {
+              claimed: true,
+              payment,
+              registration: normalizeLegacyRegistration(reg),
+              couponIncremented,
+              outboxIds,
+            };
+          })
+        )
+      )
+    );
+  },
+
+  async enqueueEmailOutbox(
+    entries: Array<{
+      idempotencyKey: string;
+      registrationId: string;
+      paymentOrderId?: string | null;
+      emailType: EmailOutboxType;
+      maxAttempts?: number;
+    }>
+  ): Promise<EmailOutboxRecord[]> {
+    const now = new Date().toISOString();
+    const created: EmailOutboxRecord[] = [];
+    if (entries.length === 0) return created;
+
+    if (memoryModeEnabled) {
+      for (const e of entries) {
+        if (memoryStore.emailOutbox.some((x) => x.idempotencyKey === e.idempotencyKey)) continue;
+        const rec: EmailOutboxRecord = {
+          id: makeOutboxId(),
+          idempotencyKey: e.idempotencyKey,
+          registrationId: e.registrationId,
+          paymentOrderId: e.paymentOrderId ?? null,
+          emailType: e.emailType,
+          status: 'PENDING',
+          attempts: 0,
+          maxAttempts: e.maxAttempts ?? 5,
+          nextAttemptAt: now,
+          lockedAt: null,
+          sentAt: null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        memoryStore.emailOutbox.push(rec);
+        created.push(clone(rec));
+      }
+      return created;
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      for (const e of entries) {
+        const id = makeOutboxId();
+        const maxAttempts = e.maxAttempts ?? 5;
+        const rows = await sql`
+          INSERT INTO ic27_email_outbox (
+            id, idempotency_key, registration_id, payment_order_id, email_type,
+            status, attempts, max_attempts, next_attempt_at, created_at, updated_at
+          ) VALUES (
+            ${id}, ${e.idempotencyKey}, ${e.registrationId}, ${e.paymentOrderId ?? null}, ${e.emailType},
+            'PENDING', 0, ${maxAttempts}, ${now}, ${now}, ${now}
+          )
+          ON CONFLICT (idempotency_key) DO NOTHING
+          RETURNING *
+        `;
+        if (rows.length > 0) created.push(mapEmailOutboxRow(rows[0]));
+      }
+      return created;
+    }
+
+    return withCollectionLock(FILES.outbox, async () => {
+      const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+      for (const e of entries) {
+        if (list.some((x) => x.idempotencyKey === e.idempotencyKey)) continue;
+        const rec: EmailOutboxRecord = {
+          id: makeOutboxId(),
+          idempotencyKey: e.idempotencyKey,
+          registrationId: e.registrationId,
+          paymentOrderId: e.paymentOrderId ?? null,
+          emailType: e.emailType,
+          status: 'PENDING',
+          attempts: 0,
+          maxAttempts: e.maxAttempts ?? 5,
+          nextAttemptAt: now,
+          lockedAt: null,
+          sentAt: null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        list.push(rec);
+        created.push(rec);
+      }
+      if (created.length > 0) await writeJsonFile(FILES.outbox, list);
+      return created;
+    });
+  },
+
+  async claimDueEmailOutbox(options?: {
+    registrationId?: string;
+    limit?: number;
+    staleLockMs?: number;
+  }): Promise<EmailOutboxRecord[]> {
+    const limit = Math.min(Math.max(options?.limit || 10, 1), 100);
+    const staleLockMs = Math.max(options?.staleLockMs ?? 5 * 60 * 1000, 1_000);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - staleLockMs).toISOString();
+
+    if (memoryModeEnabled) {
+      const due = memoryStore.emailOutbox
+        .filter((e) => {
+          if (options?.registrationId && e.registrationId !== options.registrationId) return false;
+          if (e.attempts >= e.maxAttempts) return false;
+          if (e.status === 'PENDING' && new Date(e.nextAttemptAt).getTime() <= nowMs) return true;
+          if (e.status === 'PROCESSING' && e.lockedAt && new Date(e.lockedAt).getTime() < nowMs - staleLockMs) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => new Date(a.nextAttemptAt).getTime() - new Date(b.nextAttemptAt).getTime())
+        .slice(0, limit);
+
+      for (const e of due) {
+        e.status = 'PROCESSING';
+        e.lockedAt = nowIso;
+        e.attempts += 1;
+        e.updatedAt = nowIso;
+      }
+      return clone(due);
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = options?.registrationId
+        ? await sql`
+            WITH due AS (
+              SELECT id FROM ic27_email_outbox
+              WHERE registration_id = ${options.registrationId}
+                AND attempts < max_attempts
+                AND (
+                  (status = 'PENDING' AND next_attempt_at <= ${nowIso})
+                  OR (status = 'PROCESSING' AND locked_at < ${staleIso})
+                )
+              ORDER BY next_attempt_at ASC
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )
+            UPDATE ic27_email_outbox o
+            SET status = 'PROCESSING',
+                locked_at = ${nowIso},
+                attempts = o.attempts + 1,
+                updated_at = ${nowIso}
+            FROM due
+            WHERE o.id = due.id
+            RETURNING o.*
+          `
+        : await sql`
+            WITH due AS (
+              SELECT id FROM ic27_email_outbox
+              WHERE attempts < max_attempts
+                AND (
+                  (status = 'PENDING' AND next_attempt_at <= ${nowIso})
+                  OR (status = 'PROCESSING' AND locked_at < ${staleIso})
+                )
+              ORDER BY next_attempt_at ASC
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )
+            UPDATE ic27_email_outbox o
+            SET status = 'PROCESSING',
+                locked_at = ${nowIso},
+                attempts = o.attempts + 1,
+                updated_at = ${nowIso}
+            FROM due
+            WHERE o.id = due.id
+            RETURNING o.*
+          `;
+      return rows.map(mapEmailOutboxRow);
+    }
+
+    return withCollectionLock(FILES.outbox, async () => {
+      const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+      const due = list
+        .filter((e) => {
+          if (options?.registrationId && e.registrationId !== options.registrationId) return false;
+          if (e.attempts >= e.maxAttempts) return false;
+          if (e.status === 'PENDING' && new Date(e.nextAttemptAt).getTime() <= nowMs) return true;
+          if (e.status === 'PROCESSING' && e.lockedAt && new Date(e.lockedAt).getTime() < nowMs - staleLockMs) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => new Date(a.nextAttemptAt).getTime() - new Date(b.nextAttemptAt).getTime())
+        .slice(0, limit);
+
+      for (const e of due) {
+        e.status = 'PROCESSING';
+        e.lockedAt = nowIso;
+        e.attempts += 1;
+        e.updatedAt = nowIso;
+      }
+      if (due.length > 0) await writeJsonFile(FILES.outbox, list);
+      return due;
+    });
+  },
+
+  async markEmailOutboxSent(id: string, status: 'SENT' | 'SIMULATED', sentAt: string): Promise<void> {
+    if (memoryModeEnabled) {
+      const found = memoryStore.emailOutbox.find((e) => e.id === id);
+      if (found) {
+        found.status = status;
+        found.sentAt = sentAt;
+        found.lockedAt = null;
+        found.lastError = null;
+        found.updatedAt = sentAt;
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        UPDATE ic27_email_outbox
+        SET status = ${status},
+            sent_at = ${sentAt},
+            locked_at = NULL,
+            last_error = NULL,
+            updated_at = ${sentAt}
+        WHERE id = ${id}
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.outbox, async () => {
+      const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+      const found = list.find((e) => e.id === id);
+      if (found) {
+        found.status = status;
+        found.sentAt = sentAt;
+        found.lockedAt = null;
+        found.lastError = null;
+        found.updatedAt = sentAt;
+        await writeJsonFile(FILES.outbox, list);
+      }
+    });
+  },
+
+  async markEmailOutboxFailed(
+    id: string,
+    error: string,
+    nextAttemptAt: string,
+    permanent: boolean
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    const safeError = String(error || 'Unknown email delivery error').slice(0, 1000);
+    const nextStatus: EmailOutboxStatus = permanent ? 'FAILED' : 'PENDING';
+
+    if (memoryModeEnabled) {
+      const found = memoryStore.emailOutbox.find((e) => e.id === id);
+      if (found) {
+        found.status = nextStatus;
+        found.lastError = safeError;
+        found.nextAttemptAt = nextAttemptAt;
+        found.lockedAt = null;
+        found.updatedAt = now;
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        UPDATE ic27_email_outbox
+        SET status = ${nextStatus},
+            last_error = ${safeError},
+            next_attempt_at = ${nextAttemptAt},
+            locked_at = NULL,
+            updated_at = ${now}
+        WHERE id = ${id}
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.outbox, async () => {
+      const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+      const found = list.find((e) => e.id === id);
+      if (found) {
+        found.status = nextStatus;
+        found.lastError = safeError;
+        found.nextAttemptAt = nextAttemptAt;
+        found.lockedAt = null;
+        found.updatedAt = now;
+        await writeJsonFile(FILES.outbox, list);
+      }
+    });
+  },
+
+  async listEmailOutboxForRegistration(registrationId: string): Promise<EmailOutboxRecord[]> {
+    if (memoryModeEnabled) {
+      return clone(memoryStore.emailOutbox.filter((e) => e.registrationId === registrationId));
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT * FROM ic27_email_outbox
+        WHERE registration_id = ${registrationId}
+        ORDER BY created_at ASC
+      `;
+      return rows.map(mapEmailOutboxRow);
+    }
+    const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+    return list.filter((e) => e.registrationId === registrationId);
+  },
+
+  async updateEmailOutboxNextAttemptForTest(id: string, nextAttemptAt: string): Promise<void> {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Test helper cannot run in production.');
+    }
+    if (memoryModeEnabled) {
+      const found = memoryStore.emailOutbox.find((e) => e.id === id);
+      if (found) found.nextAttemptAt = nextAttemptAt;
+      return;
+    }
+    await withCollectionLock(FILES.outbox, async () => {
+      const list = await readJsonFile<EmailOutboxRecord[]>(FILES.outbox, []);
+      const found = list.find((e) => e.id === id);
+      if (found) {
+        found.nextAttemptAt = nextAttemptAt;
+        await writeJsonFile(FILES.outbox, list);
+      }
+    });
   },
 
   async appendAuditLog(entry: RegistrationAuditLog): Promise<void> {
@@ -1628,7 +2474,7 @@ export const innovationChallengeDb = {
       return;
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       await sql`
         INSERT INTO ic27_audit_logs (
           id, registration_id, action, actor, actor_type, details, metadata, ip_address, created_at
@@ -1655,7 +2501,7 @@ export const innovationChallengeDb = {
       return clone(filtered.slice(0, limit));
     }
     if (shouldUsePostgres()) {
-      await ensureIc27Schema();
+      const sql = await getIc27Postgres();
       const rows = options?.registrationId
         ? await sql`
             SELECT * FROM ic27_audit_logs

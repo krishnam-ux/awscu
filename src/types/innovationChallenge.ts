@@ -300,8 +300,29 @@ export interface PaymentTransactionRecord {
   failureCode: string | null;
   failureDescription: string | null;
   webhookEventId: string | null;
+  checkoutVerifiedAt?: string | null;
   webhookVerifiedAt: string | null;
   rawPayloadMeta: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EmailOutboxType = 'REGISTRATION_CONFIRMATION' | 'PAYMENT_RECEIPT';
+export type EmailOutboxStatus = 'PENDING' | 'PROCESSING' | 'SENT' | 'SIMULATED' | 'FAILED';
+
+export interface EmailOutboxRecord {
+  id: string;
+  idempotencyKey: string;
+  registrationId: string;
+  paymentOrderId: string | null;
+  emailType: EmailOutboxType;
+  status: EmailOutboxStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAt: string;
+  lockedAt: string | null;
+  sentAt: string | null;
+  lastError: string | null;
   createdAt: string;
   updatedAt: string;
 }

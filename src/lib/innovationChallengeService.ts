@@ -1422,9 +1422,6 @@ async function finalizeRegistrationInternal(params: {
   reg.latestGatewayOrderId = order.id;
   reg.paymentStatus = 'ORDER_CREATED';
   await innovationChallengeDb.createOrUpdateDraft(reg);
-  if (reg.couponCode && reg.discountAmountInr > 0) {
-    await innovationChallengeDb.incrementCouponUsage(reg.couponCode);
-  }
 
   await logAudit({
     registrationId: reg.id,
@@ -1464,28 +1461,161 @@ async function finalizeRegistrationInternal(params: {
   };
 }
 
+export interface OutboxDispatchOverrides {
+  __sendConfirmationOverride?: (
+    reg: InnovationRegistration
+  ) => Promise<{ deliveryStatus: 'SENT' | 'SIMULATED' | 'FAILED'; error?: string }>;
+  __sendReceiptOverride?: (
+    reg: InnovationRegistration,
+    payment: PaymentTransactionRecord
+  ) => Promise<{ deliveryStatus: 'SENT' | 'SIMULATED' | 'FAILED'; error?: string }>;
+}
+
+/**
+ * Processes due transactional email outbox entries safely and idempotently.
+ * Retries transient failures with exponential backoff and recovers stale locks
+ * left behind by crashed processes. Never throws so committed payments are unaffected.
+ */
+export async function processPendingEmailOutbox(
+  options?: {
+    registrationId?: string;
+    limit?: number;
+    staleLockMs?: number;
+  } & OutboxDispatchOverrides
+): Promise<{ processed: number; sent: number; failed: number }> {
+  let processed = 0;
+  let sent = 0;
+  let failed = 0;
+
+  try {
+    const due = await innovationChallengeDb.claimDueEmailOutbox({
+      registrationId: options?.registrationId,
+      limit: options?.limit,
+      staleLockMs: options?.staleLockMs,
+    });
+
+    const allowOverrides = process.env.NODE_ENV !== 'production';
+    const confirmSender =
+      allowOverrides && options?.__sendConfirmationOverride
+        ? options.__sendConfirmationOverride
+        : sendRegistrationConfirmationEmail;
+    const receiptSender =
+      allowOverrides && options?.__sendReceiptOverride
+        ? options.__sendReceiptOverride
+        : sendPaymentReceiptEmail;
+
+    for (const item of due) {
+      processed += 1;
+      const attemptNow = new Date().toISOString();
+      const backoffMs = Math.min(30_000 * 2 ** Math.max(0, item.attempts - 1), 60 * 60 * 1000);
+      const nextAttemptAt = new Date(Date.now() + backoffMs).toISOString();
+      const isPermanent = item.attempts >= item.maxAttempts;
+
+      try {
+        const reg = await innovationChallengeDb.getRegistrationById(item.registrationId);
+        if (!reg) {
+          await innovationChallengeDb.markEmailOutboxFailed(
+            item.id,
+            `Registration ${item.registrationId} not found.`,
+            nextAttemptAt,
+            true
+          );
+          failed += 1;
+          continue;
+        }
+
+        if (item.emailType === 'REGISTRATION_CONFIRMATION') {
+          const res = await confirmSender(reg);
+          if (res.deliveryStatus === 'SENT' || res.deliveryStatus === 'SIMULATED') {
+            await innovationChallengeDb.markEmailOutboxSent(item.id, res.deliveryStatus, attemptNow);
+            reg.confirmationEmailStatus = res.deliveryStatus;
+            reg.confirmationEmailSentAt = attemptNow;
+            reg.updatedAt = attemptNow;
+            await innovationChallengeDb.createOrUpdateDraft(reg);
+            sent += 1;
+          } else {
+            await innovationChallengeDb.markEmailOutboxFailed(
+              item.id,
+              res.error || 'Confirmation email returned FAILED status.',
+              nextAttemptAt,
+              isPermanent
+            );
+            reg.confirmationEmailStatus = 'FAILED';
+            reg.updatedAt = attemptNow;
+            await innovationChallengeDb.createOrUpdateDraft(reg);
+            failed += 1;
+          }
+          continue;
+        }
+
+        if (item.emailType === 'PAYMENT_RECEIPT') {
+          const payment = item.paymentOrderId
+            ? await innovationChallengeDb.findPaymentByOrderId(item.paymentOrderId)
+            : null;
+          if (!payment || payment.status !== 'CAPTURED') {
+            await innovationChallengeDb.markEmailOutboxFailed(
+              item.id,
+              `Captured payment for order ${item.paymentOrderId || 'unknown'} not found.`,
+              nextAttemptAt,
+              isPermanent
+            );
+            failed += 1;
+            continue;
+          }
+          const res = await receiptSender(reg, payment);
+          if (res.deliveryStatus === 'SENT' || res.deliveryStatus === 'SIMULATED') {
+            await innovationChallengeDb.markEmailOutboxSent(item.id, res.deliveryStatus, attemptNow);
+            reg.receiptEmailStatus = res.deliveryStatus;
+            reg.receiptEmailSentAt = attemptNow;
+            reg.updatedAt = attemptNow;
+            await innovationChallengeDb.createOrUpdateDraft(reg);
+            sent += 1;
+          } else {
+            await innovationChallengeDb.markEmailOutboxFailed(
+              item.id,
+              res.error || 'Payment receipt email returned FAILED status.',
+              nextAttemptAt,
+              isPermanent
+            );
+            reg.receiptEmailStatus = 'FAILED';
+            reg.updatedAt = attemptNow;
+            await innovationChallengeDb.createOrUpdateDraft(reg);
+            failed += 1;
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await innovationChallengeDb.markEmailOutboxFailed(item.id, msg, nextAttemptAt, isPermanent);
+        failed += 1;
+      }
+    }
+  } catch (err) {
+    emitStructuredLog('ERROR', 'EMAIL_OUTBOX_PROCESS_ERROR', {
+      registrationId: options?.registrationId || null,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return { processed, sent, failed };
+}
+
 /**
  * Verifies Razorpay Standard Checkout signature (HMAC-SHA256) against the
- * stored order for the authenticated registration session and confirms it idempotently.
+ * stored order for the authenticated registration session and confirms it
+ * atomically via confirmPaymentAtomically + transactional email outbox.
  */
-export async function verifyAndConfirmIc27Payment(params: {
-  registrationId: string;
-  sessionToken: string | null | undefined;
-  orderId: string;
-  paymentId: string;
-  signature: string;
-  ipAddress: string;
-  __secretOverride?: string;
-}): Promise<{ state: 'CONFIRMED'; confirmation: PublicConfirmationView; duplicate?: boolean }> {
+export async function verifyAndConfirmIc27Payment(
+  params: {
+    registrationId: string;
+    sessionToken: string | null | undefined;
+    orderId: string;
+    paymentId: string;
+    signature: string;
+    ipAddress: string;
+    __secretOverride?: string;
+  } & OutboxDispatchOverrides
+): Promise<{ state: 'CONFIRMED'; confirmation: PublicConfirmationView; duplicate?: boolean }> {
   const reg = await getAuthorizedSession(params.registrationId, params.sessionToken);
-
-  if (reg.status === 'CONFIRMED' && reg.paymentStatus === 'CAPTURED') {
-    return {
-      state: 'CONFIRMED',
-      confirmation: toPublicConfirmationView(reg),
-      duplicate: true,
-    };
-  }
 
   const txRecord = await innovationChallengeDb.findPaymentByOrderId(params.orderId);
   if (!txRecord || txRecord.registrationId !== reg.id) {
@@ -1528,49 +1658,55 @@ export async function verifyAndConfirmIc27Payment(params: {
   }
 
   const now = new Date().toISOString();
-  txRecord.status = 'CAPTURED';
-  txRecord.gatewayPaymentId = params.paymentId;
-  txRecord.gatewaySignature = params.signature;
-  txRecord.webhookVerifiedAt = txRecord.webhookVerifiedAt || now;
-  txRecord.rawPayloadMeta = { ...txRecord.rawPayloadMeta, verifiedVia: 'STANDARD_CHECKOUT_HMAC' };
-  txRecord.updatedAt = now;
-  await innovationChallengeDb.savePaymentTransaction(txRecord);
+  const atomic = await innovationChallengeDb.confirmPaymentAtomically({
+    orderId: params.orderId,
+    registrationId: reg.id,
+    paymentId: params.paymentId,
+    signature: params.signature,
+    verifiedVia: 'CHECKOUT',
+    verifiedAt: now,
+    rawPayloadMeta: { verifiedVia: 'STANDARD_CHECKOUT_HMAC' },
+  });
 
-  reg.paymentStatus = 'CAPTURED';
-  reg.latestGatewayPaymentId = params.paymentId;
-  reg.status = 'CONFIRMED';
-  reg.confirmedAt = reg.confirmedAt || now;
-  reg.updatedAt = now;
-  await innovationChallengeDb.createOrUpdateDraft(reg);
+  const confirmedReg = atomic.registration || reg;
 
-  const [confirmRes, receiptRes] = await Promise.all([
-    sendRegistrationConfirmationEmail(reg),
-    sendPaymentReceiptEmail(reg, txRecord),
-  ]);
+  // Always flush due outbox entries for this team (recovers any crash/retry safely without duplicating SENT items)
+  await processPendingEmailOutbox({
+    registrationId: confirmedReg.id,
+    __sendConfirmationOverride: params.__sendConfirmationOverride,
+    __sendReceiptOverride: params.__sendReceiptOverride,
+  });
 
-  reg.confirmationEmailStatus = confirmRes.deliveryStatus;
-  if (confirmRes.deliveryStatus === 'SENT' || confirmRes.deliveryStatus === 'SIMULATED') {
-    reg.confirmationEmailSentAt = new Date().toISOString();
+  const latestReg = (await innovationChallengeDb.getRegistrationById(confirmedReg.id)) || confirmedReg;
+
+  if (!atomic.claimed) {
+    return {
+      state: 'CONFIRMED',
+      confirmation: toPublicConfirmationView(latestReg),
+      duplicate: true,
+    };
   }
-  reg.receiptEmailStatus = receiptRes.deliveryStatus;
-  if (receiptRes.deliveryStatus === 'SENT' || receiptRes.deliveryStatus === 'SIMULATED') {
-    reg.receiptEmailSentAt = new Date().toISOString();
-  }
-  await innovationChallengeDb.createOrUpdateDraft(reg);
 
   await logAudit({
-    registrationId: reg.id,
+    registrationId: latestReg.id,
     action: 'PAYMENT_VERIFIED_CONFIRMED',
     actor: 'RAZORPAY_CHECKOUT',
     actorType: 'SYSTEM',
-    details: `Standard Checkout signature verified (${params.paymentId}); team ${reg.registrationCode} confirmed.`,
-    metadata: { orderId: params.orderId, paymentId: params.paymentId, amountPaise: txRecord.amountPaise },
+    details: `Standard Checkout signature verified (${params.paymentId}); team ${latestReg.registrationCode} confirmed.${atomic.couponIncremented ? ` Coupon ${latestReg.couponCode} usage incremented.` : ''}`,
+    metadata: {
+      orderId: params.orderId,
+      paymentId: params.paymentId,
+      amountPaise: txRecord.amountPaise,
+      verifiedVia: 'CHECKOUT',
+      couponIncremented: atomic.couponIncremented,
+      outboxCount: atomic.outboxIds.length,
+    },
     ipAddress: params.ipAddress,
   });
 
   return {
     state: 'CONFIRMED',
-    confirmation: toPublicConfirmationView(reg),
+    confirmation: toPublicConfirmationView(latestReg),
   };
 }
 
@@ -1589,28 +1725,41 @@ export function verifyRazorpayWebhookSignature(
 }
 
 /**
- * Processes verified Razorpay webhook events idempotently.
- * Only this server-verified path marks a paid registration CONFIRMED.
+ * Processes verified Razorpay webhook events idempotently via atomic DB capture
+ * and transactional email outbox delivery.
  */
-export async function processRazorpayWebhook(params: {
-  rawBody: string;
-  signatureHeader: string | null | undefined;
-  eventIdHeader?: string | null;
-  ipAddress: string;
-  __webhookSecretOverride?: string;
-}): Promise<{ ok: boolean; handled: boolean; duplicate?: boolean; status: string }> {
+export async function processRazorpayWebhook(
+  params: {
+    rawBody: string;
+    signatureHeader: string | null | undefined;
+    eventIdHeader?: string | null;
+    ipAddress: string;
+    __webhookSecretOverride?: string;
+  } & OutboxDispatchOverrides
+): Promise<{ ok: boolean; handled: boolean; duplicate?: boolean; status: string }> {
   const secretOverride =
     process.env.NODE_ENV !== 'production' ? params.__webhookSecretOverride : undefined;
 
   if (!verifyRazorpayWebhookSignature(params.rawBody, params.signatureHeader, secretOverride)) {
-    await logAudit({
-      registrationId: null,
-      action: 'WEBHOOK_SIGNATURE_INVALID',
-      actor: 'RAZORPAY',
-      actorType: 'WEBHOOK',
-      details: 'Rejected Razorpay webhook with missing or invalid signature.',
-      ipAddress: params.ipAddress,
-    });
+    try {
+      await logAudit({
+        registrationId: null,
+        action: 'WEBHOOK_SIGNATURE_INVALID',
+        actor: 'RAZORPAY',
+        actorType: 'WEBHOOK',
+        details: 'Rejected Razorpay webhook with missing or invalid signature.',
+        ipAddress: params.ipAddress,
+      });
+    } catch (auditErr) {
+      const e = auditErr as { code?: string; message?: string };
+      const safeMsg = String(e?.message || auditErr)
+        .replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]')
+        .slice(0, 200);
+      console.error('[IC27] Best-effort WEBHOOK_SIGNATURE_INVALID audit failed:', {
+        code: e?.code || 'UNKNOWN',
+        message: safeMsg,
+      });
+    }
     throw new ServiceError('Invalid webhook signature.', 401, 'INVALID_WEBHOOK_SIGNATURE');
   }
 
@@ -1663,21 +1812,7 @@ export async function processRazorpayWebhook(params: {
 
   // Handle success events
   if (eventType === 'payment.captured' || eventType === 'order.paid') {
-    // Idempotency: duplicate callback for already-captured transaction
-    if (txRecord.status === 'CAPTURED' && reg.status === 'CONFIRMED') {
-      await logAudit({
-        registrationId: reg.id,
-        action: 'WEBHOOK_DUPLICATE_IGNORED',
-        actor: 'RAZORPAY',
-        actorType: 'WEBHOOK',
-        details: `Duplicate ${eventType} ignored for already-confirmed order ${orderId}`,
-        metadata: { eventId, orderId, paymentId },
-        ipAddress: params.ipAddress,
-      });
-      return { ok: true, handled: true, duplicate: true, status: 'ALREADY_CONFIRMED' };
-    }
-
-    // Strict server-side amount & currency verification
+    // Strict server-side amount & currency verification before atomic capture
     if (amountPaise !== reg.feeAmountPaise || currency !== 'INR') {
       await logAudit({
         registrationId: reg.id,
@@ -1691,45 +1826,52 @@ export async function processRazorpayWebhook(params: {
       throw new ServiceError('Webhook payment amount mismatch.', 400, 'AMOUNT_MISMATCH');
     }
 
-    txRecord.status = 'CAPTURED';
-    txRecord.gatewayPaymentId = paymentId || txRecord.gatewayPaymentId;
-    txRecord.gatewaySignature = params.signatureHeader || null;
-    txRecord.webhookEventId = eventId || txRecord.webhookEventId;
-    txRecord.webhookVerifiedAt = now;
-    txRecord.rawPayloadMeta = { ...txRecord.rawPayloadMeta, lastEvent: eventType, eventId };
-    txRecord.updatedAt = now;
-    await innovationChallengeDb.savePaymentTransaction(txRecord);
+    const atomic = await innovationChallengeDb.confirmPaymentAtomically({
+      orderId,
+      registrationId: reg.id,
+      paymentId: paymentId || txRecord.gatewayPaymentId,
+      signature: params.signatureHeader || null,
+      verifiedVia: 'WEBHOOK',
+      verifiedAt: now,
+      webhookEventId: eventId || null,
+      rawPayloadMeta: { lastEvent: eventType, eventId },
+    });
 
-    reg.paymentStatus = 'CAPTURED';
-    reg.latestGatewayPaymentId = txRecord.gatewayPaymentId;
-    reg.status = 'CONFIRMED';
-    reg.confirmedAt = reg.confirmedAt || now;
-    reg.updatedAt = now;
-    await innovationChallengeDb.createOrUpdateDraft(reg);
+    // Always flush pending/stale outbox rows best-effort without duplicating already-SENT emails
+    await processPendingEmailOutbox({
+      registrationId: reg.id,
+      __sendConfirmationOverride: params.__sendConfirmationOverride,
+      __sendReceiptOverride: params.__sendReceiptOverride,
+    });
 
-    // Send confirmation + payment receipt emails strictly after verified capture
-    const [confirmRes, receiptRes] = await Promise.all([
-      sendRegistrationConfirmationEmail(reg),
-      sendPaymentReceiptEmail(reg, txRecord),
-    ]);
-
-    reg.confirmationEmailStatus = confirmRes.deliveryStatus;
-    if (confirmRes.deliveryStatus === 'SENT' || confirmRes.deliveryStatus === 'SIMULATED') {
-      reg.confirmationEmailSentAt = new Date().toISOString();
+    if (!atomic.claimed) {
+      await logAudit({
+        registrationId: reg.id,
+        action: 'WEBHOOK_DUPLICATE_IGNORED',
+        actor: 'RAZORPAY',
+        actorType: 'WEBHOOK',
+        details: `Duplicate ${eventType} ignored for already-confirmed order ${orderId}`,
+        metadata: { eventId, orderId, paymentId },
+        ipAddress: params.ipAddress,
+      });
+      return { ok: true, handled: true, duplicate: true, status: 'ALREADY_CONFIRMED' };
     }
-    reg.receiptEmailStatus = receiptRes.deliveryStatus;
-    if (receiptRes.deliveryStatus === 'SENT' || receiptRes.deliveryStatus === 'SIMULATED') {
-      reg.receiptEmailSentAt = new Date().toISOString();
-    }
-    await innovationChallengeDb.createOrUpdateDraft(reg);
 
     await logAudit({
       registrationId: reg.id,
       action: 'PAYMENT_VERIFIED_CONFIRMED',
       actor: 'RAZORPAY',
       actorType: 'WEBHOOK',
-      details: `Payment captured (${txRecord.gatewayPaymentId}) verified via webhook; team ${reg.registrationCode} confirmed.`,
-      metadata: { orderId, paymentId: txRecord.gatewayPaymentId, eventId, amountPaise },
+      details: `Payment captured (${atomic.payment?.gatewayPaymentId || paymentId}) verified via webhook; team ${reg.registrationCode} confirmed.${atomic.couponIncremented ? ` Coupon ${reg.couponCode} usage incremented.` : ''}`,
+      metadata: {
+        orderId,
+        paymentId: atomic.payment?.gatewayPaymentId || paymentId,
+        eventId,
+        amountPaise,
+        verifiedVia: 'WEBHOOK',
+        couponIncremented: atomic.couponIncremented,
+        outboxCount: atomic.outboxIds.length,
+      },
       ipAddress: params.ipAddress,
     });
 

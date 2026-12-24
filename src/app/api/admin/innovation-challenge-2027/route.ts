@@ -5,7 +5,7 @@ import {
   unauthorizedAdminResponse,
   verifyAdminToken,
 } from '@/lib/adminAuth';
-import { innovationChallengeDb } from '@/lib/innovationChallengeDb';
+import { getIc27DatabaseStatus, innovationChallengeDb } from '@/lib/innovationChallengeDb';
 import {
   computeAdminAnalytics,
   dispatchTeamNotificationEmail,
@@ -101,7 +101,13 @@ export async function GET(request: Request) {
         const hitCode = (r.registrationCode || '').toLowerCase().includes(search);
         const hitEmail = r.participants.some((p) => p.email.toLowerCase().includes(search));
         const hitName = r.participants.some((p) => p.fullName.toLowerCase().includes(search));
-        if (!hitTeam && !hitCode && !hitEmail && !hitName) return false;
+        const hitMobile = r.participants.some((p) => (p.mobile || '').toLowerCase().includes(search));
+        const hitCollege = r.participants.some((p) => (p.college || '').toLowerCase().includes(search));
+        const hitOrder = (r.latestGatewayOrderId || '').toLowerCase().includes(search);
+        const hitPayment = (r.latestGatewayPaymentId || '').toLowerCase().includes(search);
+        if (!hitTeam && !hitCode && !hitEmail && !hitName && !hitMobile && !hitCollege && !hitOrder && !hitPayment) {
+          return false;
+        }
       }
       return true;
     });
@@ -148,11 +154,15 @@ export async function GET(request: Request) {
           gatewayMode: rzp.mode,
           gatewayCanTransact: rzp.canTransact,
           liveExplicitlyApproved: rzp.liveExplicitlyApproved,
+          databaseStatus: getIc27DatabaseStatus(),
         },
       },
       { headers: noStore }
     );
-  } catch {
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    const safeMsg = String(e?.message || err).replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]').slice(0, 300);
+    console.error('[IC27] GET /admin failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to load Innovation Challenge admin data.' },
       { status: 500, headers: noStore }
@@ -393,6 +403,9 @@ export async function PATCH(request: Request) {
         { status: err.statusCode, headers: noStore }
       );
     }
+    const e = err as { code?: string; message?: string };
+    const safeMsg = String(e?.message || err).replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]').slice(0, 300);
+    console.error('[IC27] PATCH /admin failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to update Innovation Challenge record.' },
       { status: 500, headers: noStore }

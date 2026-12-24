@@ -286,9 +286,11 @@ export async function sendPaymentReceiptEmail(
   if (!leader) {
     return { deliveryStatus: 'FAILED', messageId: null, error: 'Missing team leader record.' };
   }
-  if (payment.status !== 'CAPTURED' || !payment.webhookVerifiedAt) {
+  const verifiedAt = payment.webhookVerifiedAt || payment.checkoutVerifiedAt || null;
+  if (payment.status !== 'CAPTURED' || !verifiedAt) {
     return { deliveryStatus: 'FAILED', messageId: null, error: 'Payment not server-verified.' };
   }
+  const verifiedViaLabel = payment.webhookVerifiedAt ? 'Webhook' : 'Checkout Signature';
 
   const regCode = registration.registrationCode || registration.id;
   const amountDisplay = `INR ${(payment.amountPaise / 100).toFixed(2)}`;
@@ -313,7 +315,7 @@ export async function sendPaymentReceiptEmail(
         <tr><td style="padding:6px 0;font-size:12px;color:#9E9AA4;">Amount Paid</td><td style="padding:6px 0;font-size:13px;font-weight:700;color:#4ADE80;">${escapeHtml(amountDisplay)}</td></tr>
         <tr><td style="padding:6px 0;font-size:12px;color:#9E9AA4;">Order ID</td><td style="padding:6px 0;font-family:monospace;font-size:12px;color:#D4D0C8;">${escapeHtml(payment.gatewayOrderId)}</td></tr>
         <tr><td style="padding:6px 0;font-size:12px;color:#9E9AA4;">Payment ID</td><td style="padding:6px 0;font-family:monospace;font-size:12px;color:#D4D0C8;">${escapeHtml(payment.gatewayPaymentId || 'N/A')}</td></tr>
-        <tr><td style="padding:6px 0;font-size:12px;color:#9E9AA4;">Verified At</td><td style="padding:6px 0;font-size:12px;color:#D4D0C8;">${escapeHtml(new Date(payment.webhookVerifiedAt).toISOString())}</td></tr>
+        <tr><td style="padding:6px 0;font-size:12px;color:#9E9AA4;">Verified At</td><td style="padding:6px 0;font-size:12px;color:#D4D0C8;">${escapeHtml(new Date(verifiedAt).toISOString())} (${escapeHtml(verifiedViaLabel)})</td></tr>
       </table>
     </div>
   `;
@@ -331,7 +333,7 @@ export async function sendPaymentReceiptEmail(
       `Amount Paid: ${amountDisplay}`,
       `Order ID: ${payment.gatewayOrderId}`,
       `Payment ID: ${payment.gatewayPaymentId || 'N/A'}`,
-      `Verified At: ${payment.webhookVerifiedAt}`,
+      `Verified At: ${verifiedAt} (${verifiedViaLabel})`,
     ]
       .filter(Boolean)
       .join('\n'),

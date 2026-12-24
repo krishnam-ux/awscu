@@ -29,7 +29,10 @@ export async function GET() {
       },
       { headers: { 'Cache-Control': 'no-store' } }
     );
-  } catch {
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    const safeMsg = String(e?.message || err).replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]').slice(0, 300);
+    console.error('[IC27] GET /public-status failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to load challenge status.' },
       { status: 500, headers: { 'Cache-Control': 'no-store' } }

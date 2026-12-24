@@ -224,6 +224,41 @@ describe('48 Hours Innovation Challenge 2027 — Full Staging & Security Suite',
     assert.equal(stored2?.originalAmountInr, 200);
     assert.equal(stored2?.discountAmountInr, 50);
     assert.equal(stored2?.feeAmountInr, 150);
+    // Coupon usage must NOT be consumed on order creation (abandoned/failed payments)
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 0);
+
+    // Only verified payment capture increments BUILD50 usage, and webhook retry keeps it at 1
+    const build50WhBody = JSON.stringify({
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_build50_01',
+            order_id: 'order_test_build50',
+            amount: 15000,
+            currency: 'INR',
+          },
+        },
+      },
+    });
+    const build50Cap = await processRazorpayWebhook({
+      rawBody: build50WhBody,
+      signatureHeader: signWebhook(build50WhBody),
+      eventIdHeader: 'evt_build50_1',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: TEST_WEBHOOK_SECRET,
+    });
+    assert.equal(build50Cap.status, 'CONFIRMED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
+
+    const build50Dup = await processRazorpayWebhook({
+      rawBody: build50WhBody,
+      signatureHeader: signWebhook(build50WhBody),
+      eventIdHeader: 'evt_build50_1',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: TEST_WEBHOOK_SECRET,
+    });
+    assert.equal(build50Dup.duplicate, true);
     assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
 
     // Clamping guard: oversized coupon discount never produces a negative payable amount
