@@ -1123,6 +1123,70 @@ export default function Ic27RegistrationClient() {
     return () => clearInterval(id);
   }, []);
 
+  // One-time confirmation view protection:
+  // Once a student completes registration, strip query/hash from URL and clear
+  // the session cookies whenever they navigate away, close/reload the tab, or
+  // restore the page from browser Back/Forward cache (bfcache).
+  const hasConfirmation = Boolean(confirmation);
+  useEffect(() => {
+    if (!hasConfirmation) return;
+
+    if (typeof window !== 'undefined' && (window.location.search || window.location.hash)) {
+      window.history.replaceState(null, '', '/innovation-challenge-2027/register');
+    }
+
+    const clearConfirmedCookie = () => {
+      try {
+        void fetch('/api/innovation-challenge-2027/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'clear_confirmed_cookie' }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {
+        // Ignore network errors during unload
+      }
+    };
+
+    const handlePageHide = () => {
+      clearConfirmedCookie();
+    };
+
+    const handlePageShow = (evt: PageTransitionEvent) => {
+      if (evt.persisted) {
+        clearConfirmedCookie();
+        setConfirmation(null);
+        setSession(null);
+        setPendingPayment(null);
+        setStep(1);
+        setTeamName('');
+        setProjectTitle('');
+        setProjectDescription('');
+        setAwsAck(false);
+        setParticipants(EMPTY_PARTICIPANTS);
+      }
+    };
+
+    const handlePopState = () => {
+      clearConfirmedCookie();
+      setConfirmation(null);
+      setSession(null);
+      setPendingPayment(null);
+      setStep(1);
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('popstate', handlePopState);
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('popstate', handlePopState);
+      clearConfirmedCookie();
+    };
+  }, [hasConfirmation]);
+
   const handleSessionExpired = useCallback((notifyServer: boolean) => {
     if (expiryTriggeredRef.current) return;
     expiryTriggeredRef.current = true;
@@ -1331,32 +1395,10 @@ export default function Ic27RegistrationClient() {
         }
         const sessionData = res.ok ? res.data : null;
         const s = sessionData?.session as PublicRegistrationSessionView | null;
-        if (s) {
+        // Safety guard: never restore a CONFIRMED success screen from session fetch
+        if (s && s.status !== 'CONFIRMED') {
           hydrateFromSession(s);
-          if (s.status === 'CONFIRMED' && s.registrationCode) {
-            setViewMode('register');
-            setConfirmation({
-              registrationCode: s.registrationCode,
-              teamName: s.teamName,
-              teamSize: s.teamSize === 2 ? 2 : 3,
-              themeId: s.themeId,
-              themeName: s.themeName,
-              projectTitle: s.projectTitle,
-              status: s.status,
-              round1Status: s.round1Status || 'NOT_SUBMITTED',
-              round2Status: s.round2Status || 'NOT_QUALIFIED',
-              pptSubmittedAt: s.pptSubmittedAt || null,
-              pptFileName: s.pptFileName || null,
-              participants: s.participants.map((p) => ({
-                slot: p.slot,
-                role: p.role,
-                fullName: p.fullName,
-                college: p.college,
-              })),
-              confirmedAt: s.confirmedAt || new Date().toISOString(),
-              eventName: IC27_EVENT_META.fullTitle,
-            });
-          } else if (s.allEmailsVerified) {
+          if (s.allEmailsVerified) {
             setStep(5);
           } else {
             setStep(4);
@@ -2104,7 +2146,18 @@ export default function Ic27RegistrationClient() {
                   </p>
 
                   <div className="flex flex-wrap gap-3">
-                    <Link href="/innovation-challenge-2027" className="hn-btn-outline-light">
+                    <Link
+                      href="/innovation-challenge-2027"
+                      onClick={() => {
+                        void fetch('/api/innovation-challenge-2027/session', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ action: 'clear_confirmed_cookie' }),
+                          keepalive: true,
+                        }).catch(() => {});
+                      }}
+                      className="hn-btn-outline-light"
+                    >
                       Back to Event Page
                     </Link>
                     <button type="button" onClick={() => window.print()} className="hn-btn-outline-light">

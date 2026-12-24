@@ -733,7 +733,8 @@ describe('HACKNOVA 2027 Complete Security Hardening Suite', () => {
     );
     assert.equal(afterExp.status, 403);
 
-    // Confirmed team MUST NOT expire due to inactivity
+    // Confirmed team MUST NOT expire due to inactivity in DB, AND GET /session MUST
+    // NOT restore the Success page / Registration Code on refresh/back/direct access
     const cuup = await createAndVerifyTeam('CUUP No Expire Team', ['ne1@culkomail.in', 'ne2@culkomail.in']);
     const fin = await finalizeRegistration({
       registrationId: cuup.registration.id,
@@ -756,6 +757,31 @@ describe('HACKNOVA 2027 Complete Security Hardening Suite', () => {
     );
     assert.equal(cuupGet.status, 200);
     const cuupData = await cuupGet.json();
-    assert.equal(cuupData.session.status, 'CONFIRMED');
+    assert.equal(cuupData.session, null);
+    assert.equal(cuupData.cleared, true);
+    assert.match(cuupGet.headers.get('set-cookie') || '', /Max-Age=0/i);
+    assert.match(cuupGet.headers.get('cache-control') || '', /no-store/i);
+
+    // Database record remains permanently CONFIRMED with its registration code untouched
+    const cuupStillInDb = await innovationChallengeDb.getRegistrationById(cuup.registration.id);
+    assert.equal(cuupStillInDb?.status, 'CONFIRMED');
+    assert.ok(cuupStillInDb?.registrationCode);
+
+    // Explicit clear_confirmed_cookie endpoint also clears session cookies cleanly
+    const clearRes = await sessionPost(
+      new Request('http://localhost/api/innovation-challenge-2027/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          origin: 'http://localhost',
+          host: 'localhost',
+          cookie: `ic27_reg_session=${cuup.sessionToken}; ic27_reg_id=${cuup.registration.id}`,
+          'x-forwarded-for': '203.0.113.95',
+        },
+        body: JSON.stringify({ action: 'clear_confirmed_cookie' }),
+      })
+    );
+    assert.equal(clearRes.status, 200);
+    assert.match(clearRes.headers.get('set-cookie') || '', /Max-Age=0/i);
   });
 });

@@ -11,7 +11,12 @@ import {
 } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
-const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const noStore = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+  Pragma: 'no-cache',
+  Expires: '0',
+  'X-Content-Type-Options': 'nosniff',
+};
 
 function extractCookieToken(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('cookie') || '';
@@ -55,6 +60,17 @@ export async function GET(request: Request) {
     }
 
     const reg = await getAuthorizedSession(registrationId, sessionToken, { ipAddress: ip });
+    // Never restore a CONFIRMED registration success view or registration code across
+    // refreshes, Back navigation, direct URL access, or reopened browser tabs.
+    // The confirmed registration, payment, and DB records remain completely unchanged.
+    if (reg.status === 'CONFIRMED') {
+      return clearSessionCookies(
+        NextResponse.json(
+          { session: null, cleared: true },
+          { status: 200, headers: noStore }
+        )
+      );
+    }
     const publicView = await toPublicSessionView(reg);
     return NextResponse.json({ session: publicView }, { headers: noStore });
   } catch (err) {
@@ -113,6 +129,12 @@ export async function POST(request: Request) {
     extractCookieToken(request, 'ic27_reg_id') ||
     '';
   const sessionToken = extractCookieToken(request, IC27_SESSION_COOKIE);
+
+  if (action === 'clear_confirmed_cookie') {
+    return clearSessionCookies(
+      NextResponse.json({ success: true, cleared: true }, { status: 200, headers: noStore })
+    );
+  }
 
   if (action === 'expire') {
     await expireAuthorizedSession({ registrationId, sessionToken, ipAddress: ip }).catch(() => null);
