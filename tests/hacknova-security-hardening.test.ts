@@ -784,4 +784,110 @@ describe('HACKNOVA 2027 Complete Security Hardening Suite', () => {
     assert.equal(clearRes.status, 200);
     assert.match(clearRes.headers.get('set-cookie') || '', /Max-Age=0/i);
   });
+
+  // ---- PART 6: CUUP IMMEDIATE ₹0 FEE PREVIEW & ZERO-LEAK VERIFICATION ----
+  it('returns server-computed ₹0 feePreview immediately once all CUUP emails verify, and ₹200 for mixed teams', async () => {
+    // 2-member CUUP team: unverified -> feePreview is null (no pre-verification leak)
+    const cuupDraft = await saveRegistrationDraft({
+      teamName: 'CUUP Instant Free',
+      teamSize: 2,
+      themeId: 'ai-automation',
+      awsIntegrationAcknowledged: true,
+      participants: makeParticipants(['cu1@culkomail.in', 'cu2@culkomail.in']),
+      ipAddress: '10.0.0.31',
+    });
+    assert.equal(cuupDraft.publicView.feePreview, null);
+
+    // Verify member 1 only -> still null
+    let otp1 = '';
+    await issueOtpForParticipant({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      slot: 1,
+      ipAddress: '10.0.0.31',
+      __onGeneratedOtpForTest: (o) => { otp1 = o; },
+    });
+    const after1 = await verifyParticipantOtp({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      slot: 1,
+      otp: otp1,
+      ipAddress: '10.0.0.31',
+    });
+    assert.equal(after1.publicView.feePreview, null);
+
+    // Verify member 2 -> IMMEDIATELY returns ₹0, requiresPayment: false (no tier/domain leak)
+    let otp2 = '';
+    await issueOtpForParticipant({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      slot: 2,
+      ipAddress: '10.0.0.31',
+      __onGeneratedOtpForTest: (o) => { otp2 = o; },
+    });
+    const after2 = await verifyParticipantOtp({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      slot: 2,
+      otp: otp2,
+      ipAddress: '10.0.0.31',
+    });
+    assert.deepEqual(after2.publicView.feePreview, {
+      originalAmountInr: 0,
+      couponCode: null,
+      discountAmountInr: 0,
+      finalAmountInr: 0,
+      requiresPayment: false,
+    });
+    assert.equal(JSON.stringify(after2.publicView).includes('CUUP_VERIFIED_WAIVED'), false);
+
+    // Coupon apply on eligible ₹0 team stays ₹0
+    const coupRes = await validateAndApplyCoupon({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      couponCode: 'BUILD50',
+      ipAddress: '10.0.0.31',
+    });
+    assert.equal(coupRes.finalAmountInr, 0);
+    assert.equal(coupRes.couponCode, null);
+
+    // Finalize skips Razorpay and stores ₹0 in DB & Admin view
+    const finRes = await finalizeRegistration({
+      registrationId: cuupDraft.registration.id,
+      sessionToken: cuupDraft.sessionToken,
+      ipAddress: '10.0.0.31',
+    });
+    assert.equal(finRes.state, 'CONFIRMED');
+    const savedCuup = await innovationChallengeDb.getRegistrationById(cuupDraft.registration.id);
+    assert.equal(savedCuup?.feeAmountInr, 0);
+    assert.equal(savedCuup?.feeAmountPaise, 0);
+    assert.equal(savedCuup?.originalAmountInr, 0);
+    assert.equal(savedCuup?.paymentStatus, 'NOT_REQUIRED');
+    assert.equal(savedCuup?.internalFeeTier, 'CUUP_VERIFIED_WAIVED');
+
+    // Mixed-domain team (1 CUUP + 1 external) -> ₹200 required
+    const mixed = await createAndVerifyTeam('Mixed Domain Squad', ['m1@culkomail.in', 'm2@gmail.com']);
+    const mixedView = await toPublicSessionView(
+      (await innovationChallengeDb.getRegistrationById(mixed.registration.id))!
+    );
+    assert.deepEqual(mixedView.feePreview, {
+      originalAmountInr: 200,
+      couponCode: null,
+      discountAmountInr: 0,
+      finalAmountInr: 200,
+      requiresPayment: true,
+    });
+
+    // 3-member CUUP team -> ₹0 immediately after all 3 verify
+    const cuup3 = await createAndVerifyTeam('CUUP Trio Free', [
+      't1@culkomail.in',
+      't2@culkomail.in',
+      't3@culkomail.in',
+    ]);
+    const cuup3View = await toPublicSessionView(
+      (await innovationChallengeDb.getRegistrationById(cuup3.registration.id))!
+    );
+    assert.equal(cuup3View.feePreview?.finalAmountInr, 0);
+    assert.equal(cuup3View.feePreview?.requiresPayment, false);
+  });
 });

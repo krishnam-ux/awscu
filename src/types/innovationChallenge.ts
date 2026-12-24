@@ -366,6 +366,14 @@ export interface PublicParticipantStatus {
   otpMaxAttemptsReached?: boolean;
 }
 
+export interface PublicFeePreview {
+  originalAmountInr: number;
+  couponCode: string | null;
+  discountAmountInr: number;
+  finalAmountInr: number;
+  requiresPayment: boolean;
+}
+
 export interface PublicRegistrationSessionView {
   registrationId: string;
   registrationCode: string | null;
@@ -378,6 +386,7 @@ export interface PublicRegistrationSessionView {
   status: RegistrationStatus;
   allEmailsVerified: boolean;
   awsIntegrationAcknowledged: boolean;
+  feePreview?: PublicFeePreview | null;
   participants: PublicParticipantStatus[];
   round1Status: Round1SubmissionStatus;
   round2Status: Round2Status;

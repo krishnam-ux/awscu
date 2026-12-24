@@ -1337,6 +1337,21 @@ export default function Ic27RegistrationClient() {
         return prev.find((p) => p.slot === empty.slot) || empty;
       })
     );
+    if (s.feePreview) {
+      setFeeSummary({
+        originalAmountInr: s.feePreview.originalAmountInr,
+        couponCode: s.feePreview.couponCode,
+        discountAmountInr: s.feePreview.discountAmountInr,
+        finalAmountInr: s.feePreview.finalAmountInr,
+      });
+    } else {
+      setFeeSummary({
+        originalAmountInr: IC27_EVENT_META.standardFeeInr,
+        couponCode: null,
+        discountAmountInr: 0,
+        finalAmountInr: IC27_EVENT_META.standardFeeInr,
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -2761,6 +2776,24 @@ export default function Ic27RegistrationClient() {
                       })}
                     </div>
 
+                    {allVerified && (
+                      <div
+                        className={`border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs font-medium ${
+                          feeSummary.finalAmountInr === 0
+                            ? 'border-emerald-700/40 bg-emerald-50 text-emerald-900'
+                            : 'border-[#0A0A0C]/16 bg-[#FAF8F3] text-[#0A0A0C]'
+                        }`}
+                      >
+                        <span>
+                          All {session.teamSize} team emails verified.
+                        </span>
+                        <span className="hn-mono font-bold">
+                          Payable Amount: ₹{feeSummary.finalAmountInr}
+                          {feeSummary.finalAmountInr === 0 ? ' (FREE)' : ''}
+                        </span>
+                      </div>
+                    )}
+
                     <div className="flex flex-col-reverse sm:flex-row justify-between gap-3 pt-2">
                       <button type="button" onClick={() => setStep(3)} className="hn-btn-outline-light">
                         &larr; Edit Details
@@ -2827,70 +2860,95 @@ export default function Ic27RegistrationClient() {
                     </div>
 
                     {!pendingPayment && (
-                      <div className="border-t-2 border-[#E8491D] bg-[#FAF8F3] p-6 space-y-5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="hn-mono text-[10px] uppercase tracking-[0.18em] text-[#E8491D] font-semibold">
-                              Team Fee &amp; Coupon
+                      <div className={`border-t-2 ${feeSummary.finalAmountInr === 0 ? 'border-emerald-700' : 'border-[#E8491D]'} bg-[#FAF8F3] p-6 space-y-5`}>
+                        {feeSummary.finalAmountInr === 0 ? (
+                          <div className="space-y-2 text-sm">
+                            <div className="hn-mono text-[10px] uppercase tracking-[0.18em] text-emerald-800 font-semibold">
+                              Registration Fee Summary
                             </div>
-                            <div className="text-xs text-[#5C574F] mt-0.5">
-                              Flat per-team pricing ({session.teamSize} members). Have a coupon code? Apply it below.
+                            <div className="flex justify-between">
+                              <span className="text-[#5C574F]">Team Registration Fee ({session.teamSize} members)</span>
+                              <span className="hn-mono font-semibold text-emerald-800">
+                                ₹{feeSummary.finalAmountInr} (FREE)
+                              </span>
                             </div>
+                            <div className="flex justify-between border-t border-[#0A0A0C]/12 pt-2 text-base font-bold">
+                              <span className="text-[#0A0A0C]">Payable Amount (Per Team)</span>
+                              <span className="hn-mono text-emerald-800">
+                                ₹{feeSummary.finalAmountInr} (FREE)
+                              </span>
+                            </div>
+                            <p className="text-xs text-emerald-800 pt-1">
+                              No payment is required. Click Complete Registration below to confirm your team immediately.
+                            </p>
                           </div>
-                          {feeSummary.couponCode && (
-                            <button
-                              type="button"
-                              disabled={couponBusy}
-                              onClick={() => handleApplyCoupon('')}
-                              className="hn-mono text-[10px] uppercase tracking-[0.14em] text-red-700 underline cursor-pointer"
-                            >
-                              Remove {feeSummary.couponCode}
-                            </button>
-                          )}
-                        </div>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="hn-mono text-[10px] uppercase tracking-[0.18em] text-[#E8491D] font-semibold">
+                                  Team Fee &amp; Coupon
+                                </div>
+                                <div className="text-xs text-[#5C574F] mt-0.5">
+                                  Flat per-team pricing ({session.teamSize} members). Have a coupon code? Apply it below.
+                                </div>
+                              </div>
+                              {feeSummary.couponCode && (
+                                <button
+                                  type="button"
+                                  disabled={couponBusy}
+                                  onClick={() => handleApplyCoupon('')}
+                                  className="hn-mono text-[10px] uppercase tracking-[0.14em] text-red-700 underline cursor-pointer"
+                                >
+                                  Remove {feeSummary.couponCode}
+                                </button>
+                              )}
+                            </div>
 
-                        <div className="flex flex-col sm:flex-row gap-2.5">
-                          <input
-                            id="ic27-coupon-code"
-                            type="text"
-                            className="hn-input-light hn-mono uppercase flex-1"
-                            placeholder="Enter coupon code"
-                            maxLength={40}
-                            value={couponInput}
-                            onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                          />
-                          <button
-                            type="button"
-                            disabled={couponBusy || !couponInput.trim()}
-                            onClick={() => handleApplyCoupon()}
-                            className="hn-btn-outline-light shrink-0"
-                          >
-                            {couponBusy ? 'Applying...' : 'Apply Coupon'}
-                          </button>
-                        </div>
+                            <div className="flex flex-col sm:flex-row gap-2.5">
+                              <input
+                                id="ic27-coupon-code"
+                                type="text"
+                                className="hn-input-light hn-mono uppercase flex-1"
+                                placeholder="Enter coupon code"
+                                maxLength={40}
+                                value={couponInput}
+                                onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                              />
+                              <button
+                                type="button"
+                                disabled={couponBusy || !couponInput.trim()}
+                                onClick={() => handleApplyCoupon()}
+                                className="hn-btn-outline-light shrink-0"
+                              >
+                                {couponBusy ? 'Applying...' : 'Apply Coupon'}
+                              </button>
+                            </div>
 
-                        {couponFeedback && (
-                          <p className={`text-xs font-medium ${couponFeedback.type === 'ok' ? 'text-emerald-800' : 'text-red-800'}`}>
-                            {couponFeedback.text}
-                          </p>
+                            {couponFeedback && (
+                              <p className={`text-xs font-medium ${couponFeedback.type === 'ok' ? 'text-emerald-800' : 'text-red-800'}`}>
+                                {couponFeedback.text}
+                              </p>
+                            )}
+
+                            <div className="border-t border-[#0A0A0C]/12 pt-4 space-y-2 text-sm">
+                              <div className="flex justify-between">
+                                <span className="text-[#5C574F]">Standard Team Fee</span>
+                                <span className="hn-mono font-semibold text-[#0A0A0C]">₹{feeSummary.originalAmountInr}</span>
+                              </div>
+                              {feeSummary.discountAmountInr > 0 && (
+                                <div className="flex justify-between text-emerald-800">
+                                  <span>Coupon Discount ({feeSummary.couponCode})</span>
+                                  <span className="hn-mono font-semibold">&minus;₹{feeSummary.discountAmountInr}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between border-t border-[#0A0A0C]/12 pt-2 text-base font-bold">
+                                <span className="text-[#0A0A0C]">Payable Amount (Per Team)</span>
+                                <span className="hn-mono text-[#E8491D]">₹{feeSummary.finalAmountInr}</span>
+                              </div>
+                            </div>
+                          </>
                         )}
-
-                        <div className="border-t border-[#0A0A0C]/12 pt-4 space-y-2 text-sm">
-                          <div className="flex justify-between">
-                            <span className="text-[#5C574F]">Standard Team Fee</span>
-                            <span className="hn-mono font-semibold text-[#0A0A0C]">₹{feeSummary.originalAmountInr}</span>
-                          </div>
-                          {feeSummary.discountAmountInr > 0 && (
-                            <div className="flex justify-between text-emerald-800">
-                              <span>Coupon Discount ({feeSummary.couponCode})</span>
-                              <span className="hn-mono font-semibold">&minus;₹{feeSummary.discountAmountInr}</span>
-                            </div>
-                          )}
-                          <div className="flex justify-between border-t border-[#0A0A0C]/12 pt-2 text-base font-bold">
-                            <span className="text-[#0A0A0C]">Payable Amount (Per Team)</span>
-                            <span className="hn-mono text-[#E8491D]">₹{feeSummary.finalAmountInr}</span>
-                          </div>
-                        </div>
                       </div>
                     )}
 

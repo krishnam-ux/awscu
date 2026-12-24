@@ -211,6 +211,25 @@ export async function validateAndApplyCoupon(params: {
     );
   }
 
+  // If all members are already verified and eligible for ₹0 server-side, no coupon is needed.
+  if (reg.participants.length === (reg.teamSize === 2 ? 2 : 3) && reg.participants.every((p) => p.emailVerified)) {
+    const baseFee = calculateTeamFeeServerSide(reg.participants, null);
+    if (!baseFee.requiresPayment) {
+      reg.couponCode = null;
+      reg.discountAmountInr = 0;
+      reg.originalAmountInr = 0;
+      reg.updatedAt = new Date().toISOString();
+      await innovationChallengeDb.createOrUpdateDraft(reg);
+      return {
+        originalAmountInr: 0,
+        couponCode: null,
+        discountAmountInr: 0,
+        finalAmountInr: 0,
+        message: 'No payment is due for your verified team.',
+      };
+    }
+  }
+
   const cleanCode = sanitizePlainText(params.couponCode, 40).toUpperCase().replace(/\s+/g, '');
   const standardFee = Math.max(
     1,
@@ -492,6 +511,37 @@ export async function toPublicSessionView(
 
   const theme = getThemeById(reg.themeId);
   const teamSize: TeamSize = reg.teamSize === 2 ? 2 : reg.teamSize === 3 ? 3 : participants.length === 2 ? 2 : 3;
+  const allEmailsVerified =
+    participants.length === teamSize && participants.every((p) => p.emailVerified);
+
+  // Authoritative server-side fee preview computed ONLY after all team members
+  // complete email OTP verification. Never exposes internal fee tiers or domains.
+  let feePreview: PublicRegistrationSessionView['feePreview'] = null;
+  if (allEmailsVerified) {
+    try {
+      let appliedCoupon: { code: string; discountInr: number } | null = null;
+      if (reg.couponCode && reg.discountAmountInr > 0) {
+        const standardFee = Math.max(
+          1,
+          Math.round(Number(process.env.IC27_EXTERNAL_TEAM_FEE_INR || DEFAULT_EXTERNAL_TEAM_FEE_INR))
+        );
+        if (Number.isFinite(reg.discountAmountInr) && reg.discountAmountInr < standardFee) {
+          appliedCoupon = { code: reg.couponCode, discountInr: reg.discountAmountInr };
+        }
+      }
+      const computed = calculateTeamFeeServerSide(reg.participants, appliedCoupon);
+      feePreview = {
+        originalAmountInr: computed.originalAmountInr,
+        couponCode: computed.couponCode,
+        discountAmountInr: computed.discountAmountInr,
+        finalAmountInr: computed.feeAmountInr,
+        requiresPayment: computed.requiresPayment,
+      };
+    } catch {
+      feePreview = null;
+    }
+  }
+
   return {
     registrationId: reg.id,
     registrationCode: reg.registrationCode,
@@ -502,9 +552,9 @@ export async function toPublicSessionView(
     projectTitle: reg.projectTitle,
     projectDescription: reg.projectDescription,
     status: reg.status,
-    allEmailsVerified:
-      participants.length === teamSize && participants.every((p) => p.emailVerified),
+    allEmailsVerified,
     awsIntegrationAcknowledged: Boolean(reg.awsIntegrationAcknowledged),
+    feePreview,
     participants,
     round1Status: reg.round1Status || 'NOT_SUBMITTED',
     round2Status: reg.round2Status || 'NOT_QUALIFIED',
