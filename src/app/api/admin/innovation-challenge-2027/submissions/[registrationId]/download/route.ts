@@ -96,7 +96,18 @@ export async function GET(
     const fileBuffer = Buffer.from(base64, 'base64');
     const safeDownloadName = fileName.replace(/["\r\n]/g, '_');
 
-    return new NextResponse(fileBuffer, {
+    // Stream file in 512 KB chunks so 13–15 MB decks avoid buffered response payload limits
+    const CHUNK_SIZE = 512 * 1024;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < fileBuffer.length; offset += CHUNK_SIZE) {
+          controller.enqueue(fileBuffer.subarray(offset, Math.min(offset + CHUNK_SIZE, fileBuffer.length)));
+        }
+        controller.close();
+      },
+    });
+
+    return new NextResponse(stream, {
       status: 200,
       headers: {
         'Content-Type': mimeType,

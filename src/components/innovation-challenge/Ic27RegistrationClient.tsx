@@ -193,11 +193,13 @@ function Round1PptUploader({
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [uploadStage, setUploadStage] = useState('');
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(initialFileName || null);
   const [uploadedAt, setUploadedAt] = useState<string | null>(initialSubmittedAt || null);
   const [roundStatus, setRoundStatus] = useState<string>(initialRound1Status || 'NOT_SUBMITTED');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitInFlightRef = useRef(false);
 
   const locked = roundStatus === 'SHORTLISTED' || roundStatus === 'REJECTED';
 
@@ -246,8 +248,64 @@ function Round1PptUploader({
     else setEvidenceFile(candidate);
   }
 
-  function handleUpload(e: React.FormEvent) {
+  async function blobSliceToBase64(blob: Blob): Promise<string> {
+    const ab = await blob.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    const SLICE = 0x8000; // 32 KB slices avoid JS call-stack limits
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += SLICE) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + SLICE));
+    }
+    return btoa(binary);
+  }
+
+  function extractActionableError(status: number, rawText: string, parsed: Record<string, unknown>): string {
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error;
+    }
+    if (status === 413 || rawText.includes('FUNCTION_PAYLOAD_TOO_LARGE') || rawText.includes('Entity Too Large')) {
+      return 'Upload chunk exceeded the server payload limit (HTTP 413). Please refresh the page and try again.';
+    }
+    if (status === 429) {
+      return 'Too many upload requests. Please wait a few seconds and retry.';
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      return `Upload temporarily interrupted by the server (HTTP ${status}). Please retry — your form details are preserved.`;
+    }
+    if (status >= 500) {
+      return `Server error while saving presentation (HTTP ${status}). Please retry — your form details are preserved.`;
+    }
+    return status > 0
+      ? `Upload failed (HTTP ${status}). Please check your details and try again.`
+      : 'Upload failed. Please check your connection and try again.';
+  }
+
+  async function postJsonWithTimeout(payload: Record<string, unknown>, timeoutMs = 45_000): Promise<{ ok: boolean; status: number; data: Record<string, unknown>; rawText: string }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch('/api/innovation-challenge-2027/ppt/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(rawText || '{}') as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+      return { ok: res.ok, status: res.status, data, rawText };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
+    if (submitInFlightRef.current || uploading) return;
     setMsg(null);
     if (!file) {
       setMsg({ type: 'err', text: 'Attach a PPT, PPTX, or PDF file before uploading.' });
@@ -288,77 +346,154 @@ function Round1PptUploader({
       return;
     }
 
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('architectureFile', archFile);
-    fd.append('evidenceFile', evidenceFile);
-    fd.append('awsServices', JSON.stringify(awsServices));
-    fd.append(
-      'awsServicePurposes',
-      JSON.stringify(awsServices.map((service) => ({ service, purpose: (awsPurposes[service] || '').trim() })))
-    );
-    fd.append('awsIntegrationExplanation', awsExplanation.trim());
-    if (awsDocumentation.trim()) fd.append('awsDocumentation', awsDocumentation.trim());
-    if (awsDocumentationUrl.trim()) fd.append('awsDocumentationUrl', awsDocumentationUrl.trim());
-    if (projectTitle.trim()) fd.append('projectTitle', projectTitle.trim());
-    if (projectDescription.trim()) fd.append('projectDescription', projectDescription.trim());
-    if (githubUrl.trim()) fd.append('githubUrl', githubUrl.trim());
-    if (demoUrl.trim()) fd.append('demoUrl', demoUrl.trim());
-    if (notes.trim()) fd.append('notes', notes.trim());
-    if (mode === 'session' && registrationId) {
-      fd.append('registrationId', registrationId);
-    } else {
-      fd.append('registrationCode', regCode.trim().toUpperCase());
-      fd.append('leaderEmail', leaderEmail.trim());
-    }
+    const authPayload: Record<string, unknown> =
+      mode === 'session' && registrationId
+        ? { registrationId }
+        : { registrationCode: regCode.trim().toUpperCase(), leaderEmail: leaderEmail.trim() };
 
+    const metadataPayload: Record<string, unknown> = {
+      ...authPayload,
+      fileName: file.name,
+      fileSizeBytes: file.size,
+      architectureMeta: { fileName: archFile.name, sizeBytes: archFile.size },
+      evidenceMeta: { fileName: evidenceFile.name, sizeBytes: evidenceFile.size },
+      awsServices,
+      awsServicePurposes: awsServices.map((service) => ({ service, purpose: (awsPurposes[service] || '').trim() })),
+      awsIntegrationExplanation: awsExplanation.trim(),
+      awsDocumentation: awsDocumentation.trim() || undefined,
+      awsDocumentationUrl: awsDocumentationUrl.trim() || undefined,
+      projectTitle: projectTitle.trim() || undefined,
+      projectDescription: projectDescription.trim() || undefined,
+      githubUrl: githubUrl.trim() || undefined,
+      demoUrl: demoUrl.trim() || undefined,
+      notes: notes.trim(),
+    };
+
+    submitInFlightRef.current = true;
     setUploading(true);
-    setProgress(0);
+    setProgress(2);
+    setUploadStage('Preparing upload session...');
 
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/innovation-challenge-2027/ppt/submit', true);
-    xhr.timeout = 60_000;
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        setProgress(Math.round((ev.loaded / ev.total) * 100));
-      }
-    };
-    xhr.ontimeout = () => {
-      setUploading(false);
-      setProgress(0);
-      setMsg({ type: 'err', text: 'Upload timed out. Check your connection and try again.' });
-    };
-    xhr.onerror = () => {
-      setUploading(false);
-      setProgress(0);
-      setMsg({ type: 'err', text: 'Network error while uploading. Please try again.' });
-    };
-    xhr.onload = () => {
-      setUploading(false);
-      let data: Record<string, unknown> = {};
-      try {
-        data = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
-      } catch {
-        data = {};
-      }
-      if (xhr.status < 200 || xhr.status >= 300) {
+    let activeUploadId = '';
+    try {
+      const initRes = await postJsonWithTimeout({ phase: 'init', ...metadataPayload }, 30_000);
+      if (!initRes.ok) {
         setProgress(0);
-        setMsg({ type: 'err', text: String(data.error || 'Upload failed. Please verify your details.') });
+        setMsg({ type: 'err', text: extractActionableError(initRes.status, initRes.rawText, initRes.data) });
         return;
       }
-      const sub = (data.submission || {}) as { fileName?: string; submittedAt?: string; status?: string };
+
+      const uploadId = String(initRes.data.uploadId || '');
+      const chunkSizeBytes = Math.max(512 * 1024, Number(initRes.data.chunkSizeBytes || 2_097_150));
+      if (!uploadId) {
+        setProgress(0);
+        setMsg({ type: 'err', text: 'Server did not return an upload session ID. Please retry.' });
+        return;
+      }
+      activeUploadId = uploadId;
+
+      const assets: Array<{ asset: 'ppt' | 'architecture' | 'evidence'; blob: File; label: string }> = [
+        { asset: 'ppt', blob: file, label: 'presentation deck' },
+        { asset: 'architecture', blob: archFile, label: 'architecture diagram' },
+        { asset: 'evidence', blob: evidenceFile, label: 'integration evidence' },
+      ];
+      const totalBytes = assets.reduce((sum, a) => sum + a.blob.size, 0);
+      let uploadedBytes = 0;
+
+      for (const item of assets) {
+        const totalChunks = Math.max(1, Math.ceil(item.blob.size / chunkSizeBytes));
+        let expectedOffset = 0;
+
+        for (let idx = 0; idx < totalChunks; idx += 1) {
+          const start = idx * chunkSizeBytes;
+          const end = Math.min(start + chunkSizeBytes, item.blob.size);
+          setUploadStage(`Uploading ${item.label} (${idx + 1}/${totalChunks})...`);
+          const chunkBase64 = await blobSliceToBase64(item.blob.slice(start, end));
+
+          let chunkOk = false;
+          let lastErrText = '';
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const cRes = await postJsonWithTimeout(
+                {
+                  phase: 'chunk',
+                  ...authPayload,
+                  uploadId,
+                  asset: item.asset,
+                  expectedOffset,
+                  chunkBase64,
+                },
+                60_000
+              );
+              if (cRes.ok) {
+                chunkOk = true;
+                break;
+              }
+              lastErrText = extractActionableError(cRes.status, cRes.rawText, cRes.data);
+              const retryable = cRes.status === 429 || cRes.status === 502 || cRes.status === 503 || cRes.status === 504;
+              if (!retryable) break;
+            } catch (err) {
+              lastErrText =
+                (err as { name?: string })?.name === 'AbortError'
+                  ? 'A chunk upload timed out. Retrying...'
+                  : 'Network interruption during upload. Retrying...';
+            }
+          }
+
+          if (!chunkOk) {
+            await postJsonWithTimeout({ phase: 'abort', ...authPayload, uploadId }, 10_000).catch(() => null);
+            activeUploadId = '';
+            setProgress(0);
+            setMsg({ type: 'err', text: lastErrText || `Failed while uploading ${item.label}. Please retry.` });
+            return;
+          }
+
+          expectedOffset += chunkBase64.length;
+          uploadedBytes += end - start;
+          const pct = Math.min(94, Math.max(5, Math.round((uploadedBytes / totalBytes) * 90) + 4));
+          setProgress(pct);
+        }
+      }
+
+      setUploadStage('Verifying and finalizing submission...');
+      setProgress(96);
+
+      const finRes = await postJsonWithTimeout({ phase: 'finalize', uploadId, ...metadataPayload }, 45_000);
+      if (!finRes.ok) {
+        setProgress(0);
+        setMsg({ type: 'err', text: extractActionableError(finRes.status, finRes.rawText, finRes.data) });
+        return;
+      }
+
+      activeUploadId = '';
+      const sub = (finRes.data.submission || {}) as { fileName?: string; submittedAt?: string; status?: string };
       const subName = sub.fileName || file.name;
       const subAt = sub.submittedAt || new Date().toISOString();
       const nextStatus = sub.status || 'SUBMITTED';
       setProgress(100);
+      setUploadStage('Upload complete');
       setUploadedFileName(subName);
       setUploadedAt(subAt);
       setRoundStatus(nextStatus);
       setFile(null);
-      setMsg({ type: 'ok', text: `Round 01 presentation "${subName}" uploaded securely.` });
+      setMsg({ type: 'ok', text: `Round 01 presentation "${subName}" uploaded securely and linked to your team.` });
       onUploaded?.(subName, subAt, nextStatus);
-    };
-    xhr.send(fd);
+    } catch (err) {
+      if (activeUploadId) {
+        await postJsonWithTimeout({ phase: 'abort', ...authPayload, uploadId: activeUploadId }, 10_000).catch(() => null);
+      }
+      setProgress(0);
+      const isAbort = (err as { name?: string })?.name === 'AbortError';
+      setMsg({
+        type: 'err',
+        text: isAbort
+          ? 'Upload timed out. Check your connection and retry — your form details are preserved.'
+          : 'Network error while uploading. Please retry — your form details are preserved.',
+      });
+    } finally {
+      submitInFlightRef.current = false;
+      setUploading(false);
+    }
   }
 
   return (
@@ -776,6 +911,21 @@ function Round1PptUploader({
               onChange={(e) => setNotes(e.target.value)}
             />
           </div>
+
+          {uploading && (
+            <div className="space-y-1.5 border border-[#0A0A0C]/15 bg-white p-3">
+              <div className="flex items-center justify-between text-[11px] hn-mono text-[#0A0A0C]">
+                <span>{uploadStage || 'Uploading...'}</span>
+                <span className="font-bold">{progress}%</span>
+              </div>
+              <div className="h-2 w-full bg-[#E5E2DC] overflow-hidden">
+                <div
+                  className="h-full bg-[#E8491D] transition-all duration-200"
+                  style={{ width: `${progress}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <button
             type="submit"

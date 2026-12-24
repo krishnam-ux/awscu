@@ -692,6 +692,21 @@ function parseAwsAssetMeta(val: unknown): AwsAssetMeta | null {
   };
 }
 
+const STAGE_MARKER_PREFIX = '\n__IC27_STAGE__:';
+
+export function stripStageMarker(val: string): string {
+  if (!val) return '';
+  const idx = val.indexOf(STAGE_MARKER_PREFIX);
+  return idx >= 0 ? val.slice(0, idx) : val;
+}
+
+function getStagedSlice(val: string, uploadId: string): string | null {
+  const marker = `${STAGE_MARKER_PREFIX}${uploadId}:`;
+  const idx = val.indexOf(marker);
+  if (idx < 0) return null;
+  return val.slice(idx + marker.length);
+}
+
 function mapSubmissionRow(row: Record<string, unknown>, includeData: boolean): Round1SubmissionRecord {
   return {
     id: String(row.id),
@@ -707,9 +722,9 @@ function mapSubmissionRow(row: Record<string, unknown>, includeData: boolean): R
     awsDocumentation: String(row.aws_documentation || ''),
     awsDocumentationUrl: String(row.aws_documentation_url || ''),
     awsArchitectureFile: parseAwsAssetMeta(row.aws_architecture_file),
-    awsArchitectureDataBase64: includeData ? String(row.aws_architecture_data_base64 || '') : '',
+    awsArchitectureDataBase64: includeData ? stripStageMarker(String(row.aws_architecture_data_base64 || '')) : '',
     awsEvidenceFile: parseAwsAssetMeta(row.aws_evidence_file),
-    awsEvidenceDataBase64: includeData ? String(row.aws_evidence_data_base64 || '') : '',
+    awsEvidenceDataBase64: includeData ? stripStageMarker(String(row.aws_evidence_data_base64 || '')) : '',
     awsIntegrationVerified: Boolean(row.aws_integration_verified),
     awsReviewNotes: String(row.aws_review_notes || ''),
     fileName: String(row.file_name),
@@ -718,7 +733,7 @@ function mapSubmissionRow(row: Record<string, unknown>, includeData: boolean): R
     storageProvider: row.storage_provider === 'S3' ? 'S3' : 'DB_INLINE',
     s3Bucket: row.s3_bucket ? String(row.s3_bucket) : null,
     s3Key: row.s3_key ? String(row.s3_key) : null,
-    storageDataBase64: includeData ? String(row.storage_data_base64 || '') : '',
+    storageDataBase64: includeData ? stripStageMarker(String(row.storage_data_base64 || '')) : '',
     uploadedByEmail: String(row.uploaded_by_email || ''),
     notes: String(row.notes || ''),
     status: (row.status || 'SUBMITTED') as Round1SubmissionStatus,
@@ -1579,7 +1594,12 @@ export const innovationChallengeDb = {
       const found = memoryStore.submissions.find((s) => s.registrationId === registrationId);
       if (!found) return null;
       return includeData
-        ? clone(found)
+        ? {
+            ...clone(found),
+            storageDataBase64: stripStageMarker(found.storageDataBase64),
+            awsArchitectureDataBase64: stripStageMarker(found.awsArchitectureDataBase64),
+            awsEvidenceDataBase64: stripStageMarker(found.awsEvidenceDataBase64),
+          }
         : { ...clone(found), storageDataBase64: '', awsArchitectureDataBase64: '', awsEvidenceDataBase64: '' };
     }
     if (shouldUsePostgres()) {
@@ -1648,7 +1668,9 @@ export const innovationChallengeDb = {
       updatedAt: s.updatedAt,
     });
     if (memoryModeEnabled) {
-      return memoryStore.submissions.map((s) => stripData(clone(s)));
+      return memoryStore.submissions
+        .filter((s) => s.status !== 'NOT_SUBMITTED')
+        .map((s) => stripData(clone(s)));
     }
     if (shouldUsePostgres()) {
       const sql = await getIc27Postgres();
@@ -1661,12 +1683,626 @@ export const innovationChallengeDb = {
                round2_rubric_scores, round2_score, round2_feedback, assigned_judge,
                reviewed_by, reviewed_at, submitted_at, updated_at
         FROM ic27_round1_submissions
+        WHERE status <> 'NOT_SUBMITTED'
         ORDER BY submitted_at DESC
       `;
       return rows.map((r: Record<string, unknown>) => stripData(mapSubmissionRow(r, false)));
     }
     const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
-    return list.map(stripData);
+    return list.filter((s) => s.status !== 'NOT_SUBMITTED').map(stripData);
+  },
+
+  /**
+   * Initializes a zero-schema-change staged chunked upload in ic27_round1_submissions.
+   * - First-time upload: creates a hidden status='NOT_SUBMITTED' placeholder row.
+   * - Replacement upload: preserves committed base64 untouched before the stage marker.
+   */
+  async initRound1ChunkedUpload(params: {
+    id: string;
+    registrationId: string;
+    registrationCode: string;
+    uploadId: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    uploadedByEmail: string;
+    hasArchitecture: boolean;
+    hasEvidence: boolean;
+    now: string;
+  }): Promise<void> {
+    const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
+    if (memoryModeEnabled) {
+      const existing = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
+      if (existing) {
+        existing.storageDataBase64 = stripStageMarker(existing.storageDataBase64) + marker;
+        if (params.hasArchitecture) {
+          existing.awsArchitectureDataBase64 = stripStageMarker(existing.awsArchitectureDataBase64) + marker;
+        }
+        if (params.hasEvidence) {
+          existing.awsEvidenceDataBase64 = stripStageMarker(existing.awsEvidenceDataBase64) + marker;
+        }
+      } else {
+        memoryStore.submissions.push({
+          id: params.id,
+          registrationId: params.registrationId,
+          registrationCode: params.registrationCode,
+          projectTitle: '',
+          projectDescription: '',
+          githubUrl: '',
+          demoUrl: '',
+          awsServices: [],
+          awsServicePurposes: [],
+          awsIntegrationExplanation: '',
+          awsDocumentation: '',
+          awsDocumentationUrl: '',
+          awsArchitectureFile: null,
+          awsArchitectureDataBase64: params.hasArchitecture ? marker : '',
+          awsEvidenceFile: null,
+          awsEvidenceDataBase64: params.hasEvidence ? marker : '',
+          awsIntegrationVerified: false,
+          awsReviewNotes: '',
+          fileName: params.fileName,
+          mimeType: params.mimeType,
+          sizeBytes: Math.max(1, params.sizeBytes),
+          storageProvider: 'DB_INLINE',
+          s3Bucket: null,
+          s3Key: null,
+          storageDataBase64: marker,
+          uploadedByEmail: params.uploadedByEmail,
+          notes: '',
+          status: 'NOT_SUBMITTED',
+          rubricScores: null,
+          juryScore: null,
+          juryFeedback: '',
+          round2RubricScores: null,
+          round2Score: null,
+          round2Feedback: '',
+          assignedJudge: null,
+          reviewedBy: null,
+          reviewedAt: null,
+          submittedAt: params.now,
+          updatedAt: params.now,
+        });
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const updated = await sql`
+        UPDATE ic27_round1_submissions
+        SET storage_data_base64 = split_part(storage_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker},
+            aws_architecture_data_base64 = CASE
+              WHEN ${params.hasArchitecture} THEN split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
+              ELSE split_part(aws_architecture_data_base64, ${STAGE_MARKER_PREFIX}, 1)
+            END,
+            aws_evidence_data_base64 = CASE
+              WHEN ${params.hasEvidence} THEN split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1) || ${marker}
+              ELSE split_part(aws_evidence_data_base64, ${STAGE_MARKER_PREFIX}, 1)
+            END
+        WHERE registration_id = ${params.registrationId}
+        RETURNING id
+      `;
+      if (updated.length === 0) {
+        await sql`
+          INSERT INTO ic27_round1_submissions (
+            id, registration_id, registration_code, file_name, mime_type, size_bytes,
+            storage_provider, storage_data_base64,
+            aws_architecture_data_base64, aws_evidence_data_base64,
+            uploaded_by_email, status, submitted_at, updated_at
+          ) VALUES (
+            ${params.id}, ${params.registrationId}, ${params.registrationCode},
+            ${params.fileName}, ${params.mimeType}, ${Math.max(1, params.sizeBytes)},
+            'DB_INLINE', ${marker},
+            ${params.hasArchitecture ? marker : ''}, ${params.hasEvidence ? marker : ''},
+            ${params.uploadedByEmail}, 'NOT_SUBMITTED', ${params.now}, ${params.now}
+          )
+        `;
+      }
+      return;
+    }
+    await withCollectionLock(FILES.submissions, async () => {
+      const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+      const existing = list.find((s) => s.registrationId === params.registrationId);
+      if (existing) {
+        existing.storageDataBase64 = stripStageMarker(existing.storageDataBase64) + marker;
+        if (params.hasArchitecture) {
+          existing.awsArchitectureDataBase64 = stripStageMarker(existing.awsArchitectureDataBase64) + marker;
+        }
+        if (params.hasEvidence) {
+          existing.awsEvidenceDataBase64 = stripStageMarker(existing.awsEvidenceDataBase64) + marker;
+        }
+      } else {
+        list.push({
+          id: params.id,
+          registrationId: params.registrationId,
+          registrationCode: params.registrationCode,
+          projectTitle: '',
+          projectDescription: '',
+          githubUrl: '',
+          demoUrl: '',
+          awsServices: [],
+          awsServicePurposes: [],
+          awsIntegrationExplanation: '',
+          awsDocumentation: '',
+          awsDocumentationUrl: '',
+          awsArchitectureFile: null,
+          awsArchitectureDataBase64: params.hasArchitecture ? marker : '',
+          awsEvidenceFile: null,
+          awsEvidenceDataBase64: params.hasEvidence ? marker : '',
+          awsIntegrationVerified: false,
+          awsReviewNotes: '',
+          fileName: params.fileName,
+          mimeType: params.mimeType,
+          sizeBytes: Math.max(1, params.sizeBytes),
+          storageProvider: 'DB_INLINE',
+          s3Bucket: null,
+          s3Key: null,
+          storageDataBase64: marker,
+          uploadedByEmail: params.uploadedByEmail,
+          notes: '',
+          status: 'NOT_SUBMITTED',
+          rubricScores: null,
+          juryScore: null,
+          juryFeedback: '',
+          round2RubricScores: null,
+          round2Score: null,
+          round2Feedback: '',
+          assignedJudge: null,
+          reviewedBy: null,
+          reviewedAt: null,
+          submittedAt: params.now,
+          updatedAt: params.now,
+        });
+      }
+      await writeJsonFile(FILES.submissions, list);
+    });
+  },
+
+  /**
+   * Idempotently appends one base64 chunk to the staged asset column matching uploadId.
+   */
+  async appendRound1UploadChunk(params: {
+    registrationId: string;
+    uploadId: string;
+    asset: 'ppt' | 'architecture' | 'evidence';
+    expectedOffset: number;
+    chunkBase64: string;
+    maxBase64Length: number;
+  }): Promise<'APPENDED' | 'ALREADY_RECEIVED' | 'CONFLICT' | 'EXPIRED' | 'TOO_LARGE'> {
+    const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
+    const colKey =
+      params.asset === 'architecture'
+        ? 'awsArchitectureDataBase64'
+        : params.asset === 'evidence'
+          ? 'awsEvidenceDataBase64'
+          : 'storageDataBase64';
+
+    if (memoryModeEnabled) {
+      const sub = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
+      if (!sub) return 'EXPIRED';
+      const staged = getStagedSlice(sub[colKey], params.uploadId);
+      if (staged === null) return 'EXPIRED';
+      if (staged.length === params.expectedOffset) {
+        if (staged.length + params.chunkBase64.length > params.maxBase64Length) return 'TOO_LARGE';
+        sub[colKey] = `${sub[colKey]}${params.chunkBase64}`;
+        return 'APPENDED';
+      }
+      if (staged.length >= params.expectedOffset + params.chunkBase64.length) {
+        return 'ALREADY_RECEIVED';
+      }
+      return 'CONFLICT';
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const applyFor = async (colSql: 'storage_data_base64' | 'aws_architecture_data_base64' | 'aws_evidence_data_base64') => {
+        const meta =
+          colSql === 'aws_architecture_data_base64'
+            ? await sql`
+                SELECT strpos(aws_architecture_data_base64, ${marker}) AS pos,
+                       length(split_part(aws_architecture_data_base64, ${marker}, 2)) AS staged_len
+                FROM ic27_round1_submissions
+                WHERE registration_id = ${params.registrationId}
+                LIMIT 1
+              `
+            : colSql === 'aws_evidence_data_base64'
+              ? await sql`
+                  SELECT strpos(aws_evidence_data_base64, ${marker}) AS pos,
+                         length(split_part(aws_evidence_data_base64, ${marker}, 2)) AS staged_len
+                  FROM ic27_round1_submissions
+                  WHERE registration_id = ${params.registrationId}
+                  LIMIT 1
+                `
+              : await sql`
+                  SELECT strpos(storage_data_base64, ${marker}) AS pos,
+                         length(split_part(storage_data_base64, ${marker}, 2)) AS staged_len
+                  FROM ic27_round1_submissions
+                  WHERE registration_id = ${params.registrationId}
+                  LIMIT 1
+                `;
+        if (meta.length === 0 || Number(meta[0].pos || 0) <= 0) return 'EXPIRED';
+        const stagedLen = Number(meta[0].staged_len || 0);
+        if (stagedLen >= params.expectedOffset + params.chunkBase64.length) return 'ALREADY_RECEIVED';
+        if (stagedLen !== params.expectedOffset) return 'CONFLICT';
+        if (stagedLen + params.chunkBase64.length > params.maxBase64Length) return 'TOO_LARGE';
+
+        const updated =
+          colSql === 'aws_architecture_data_base64'
+            ? await sql`
+                UPDATE ic27_round1_submissions
+                SET aws_architecture_data_base64 = aws_architecture_data_base64 || ${params.chunkBase64}
+                WHERE registration_id = ${params.registrationId}
+                  AND strpos(aws_architecture_data_base64, ${marker}) > 0
+                  AND length(split_part(aws_architecture_data_base64, ${marker}, 2)) = ${params.expectedOffset}
+                RETURNING id
+              `
+            : colSql === 'aws_evidence_data_base64'
+              ? await sql`
+                  UPDATE ic27_round1_submissions
+                  SET aws_evidence_data_base64 = aws_evidence_data_base64 || ${params.chunkBase64}
+                  WHERE registration_id = ${params.registrationId}
+                    AND strpos(aws_evidence_data_base64, ${marker}) > 0
+                    AND length(split_part(aws_evidence_data_base64, ${marker}, 2)) = ${params.expectedOffset}
+                  RETURNING id
+                `
+              : await sql`
+                  UPDATE ic27_round1_submissions
+                  SET storage_data_base64 = storage_data_base64 || ${params.chunkBase64}
+                  WHERE registration_id = ${params.registrationId}
+                    AND strpos(storage_data_base64, ${marker}) > 0
+                    AND length(split_part(storage_data_base64, ${marker}, 2)) = ${params.expectedOffset}
+                  RETURNING id
+                `;
+        return updated.length > 0 ? 'APPENDED' : 'CONFLICT';
+      };
+
+      const colSql =
+        params.asset === 'architecture'
+          ? 'aws_architecture_data_base64'
+          : params.asset === 'evidence'
+            ? 'aws_evidence_data_base64'
+            : 'storage_data_base64';
+      return applyFor(colSql);
+    }
+
+    return withCollectionLock(FILES.submissions, async () => {
+      const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+      const sub = list.find((s) => s.registrationId === params.registrationId);
+      if (!sub) return 'EXPIRED';
+      const staged = getStagedSlice(sub[colKey], params.uploadId);
+      if (staged === null) return 'EXPIRED';
+      if (staged.length === params.expectedOffset) {
+        if (staged.length + params.chunkBase64.length > params.maxBase64Length) return 'TOO_LARGE';
+        sub[colKey] = `${sub[colKey]}${params.chunkBase64}`;
+        await writeJsonFile(FILES.submissions, list);
+        return 'APPENDED';
+      }
+      if (staged.length >= params.expectedOffset + params.chunkBase64.length) {
+        return 'ALREADY_RECEIVED';
+      }
+      return 'CONFLICT';
+    });
+  },
+
+  /**
+   * Reads only the staged head (64 base64 chars), total base64 length, and tail padding
+   * so magic bytes and exact decoded byte counts can be validated without pulling 18 MB into RAM.
+   */
+  async getRound1StagedAssetHeads(params: {
+    registrationId: string;
+    uploadId: string;
+  }): Promise<{
+    ppt: { present: boolean; headBase64: string; b64Len: number; tail: string };
+    architecture: { present: boolean; headBase64: string; b64Len: number; tail: string };
+    evidence: { present: boolean; headBase64: string; b64Len: number; tail: string };
+  } | null> {
+    const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
+    const inspect = (val: string) => {
+      const staged = getStagedSlice(val, params.uploadId);
+      if (staged === null) return { present: false, headBase64: '', b64Len: 0, tail: '' };
+      return {
+        present: true,
+        headBase64: staged.slice(0, 64),
+        b64Len: staged.length,
+        tail: staged.slice(-2),
+      };
+    };
+
+    if (memoryModeEnabled) {
+      const sub = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
+      if (!sub) return null;
+      return {
+        ppt: inspect(sub.storageDataBase64),
+        architecture: inspect(sub.awsArchitectureDataBase64),
+        evidence: inspect(sub.awsEvidenceDataBase64),
+      };
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT strpos(storage_data_base64, ${marker}) AS ppt_pos,
+               substring(split_part(storage_data_base64, ${marker}, 2), 1, 64) AS ppt_head,
+               length(split_part(storage_data_base64, ${marker}, 2)) AS ppt_len,
+               right(split_part(storage_data_base64, ${marker}, 2), 2) AS ppt_tail,
+               strpos(aws_architecture_data_base64, ${marker}) AS arch_pos,
+               substring(split_part(aws_architecture_data_base64, ${marker}, 2), 1, 64) AS arch_head,
+               length(split_part(aws_architecture_data_base64, ${marker}, 2)) AS arch_len,
+               right(split_part(aws_architecture_data_base64, ${marker}, 2), 2) AS arch_tail,
+               strpos(aws_evidence_data_base64, ${marker}) AS ev_pos,
+               substring(split_part(aws_evidence_data_base64, ${marker}, 2), 1, 64) AS ev_head,
+               length(split_part(aws_evidence_data_base64, ${marker}, 2)) AS ev_len,
+               right(split_part(aws_evidence_data_base64, ${marker}, 2), 2) AS ev_tail
+        FROM ic27_round1_submissions
+        WHERE registration_id = ${params.registrationId}
+        LIMIT 1
+      `;
+      if (rows.length === 0) return null;
+      const r = rows[0];
+      return {
+        ppt: {
+          present: Number(r.ppt_pos || 0) > 0,
+          headBase64: String(r.ppt_head || ''),
+          b64Len: Number(r.ppt_len || 0),
+          tail: String(r.ppt_tail || ''),
+        },
+        architecture: {
+          present: Number(r.arch_pos || 0) > 0,
+          headBase64: String(r.arch_head || ''),
+          b64Len: Number(r.arch_len || 0),
+          tail: String(r.arch_tail || ''),
+        },
+        evidence: {
+          present: Number(r.ev_pos || 0) > 0,
+          headBase64: String(r.ev_head || ''),
+          b64Len: Number(r.ev_len || 0),
+          tail: String(r.ev_tail || ''),
+        },
+      };
+    }
+
+    const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+    const sub = list.find((s) => s.registrationId === params.registrationId);
+    if (!sub) return null;
+    return {
+      ppt: inspect(sub.storageDataBase64),
+      architecture: inspect(sub.awsArchitectureDataBase64),
+      evidence: inspect(sub.awsEvidenceDataBase64),
+    };
+  },
+
+  /**
+   * Atomically commits staged base64 blobs AND updates ic27_registrations in ONE transaction.
+   * Never copies 18 MB blobs back through Node.js RAM on DB_INLINE storage.
+   */
+  async finalizeRound1ChunkedUpload(params: {
+    registrationId: string;
+    uploadId: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    uploadedByEmail: string;
+    notes: string;
+    projectTitle: string;
+    projectDescription: string;
+    githubUrl: string;
+    demoUrl: string;
+    awsServices: string[];
+    awsServicePurposes: AwsServiceEntry[];
+    awsIntegrationExplanation: string;
+    awsDocumentation: string;
+    awsDocumentationUrl: string;
+    awsArchitectureFile: AwsAssetMeta | null;
+    awsEvidenceFile: AwsAssetMeta | null;
+    now: string;
+  }): Promise<{ committed: boolean; hadPreviousSubmission: boolean }> {
+    const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
+
+    if (memoryModeEnabled) {
+      const sub = memoryStore.submissions.find((s) => s.registrationId === params.registrationId);
+      const reg = memoryStore.registrations.find((r) => r.id === params.registrationId);
+      if (!sub || !reg) return { committed: false, hadPreviousSubmission: false };
+      const pptStaged = getStagedSlice(sub.storageDataBase64, params.uploadId);
+      if (pptStaged === null) return { committed: false, hadPreviousSubmission: false };
+      const hadPrev = sub.status !== 'NOT_SUBMITTED';
+      const archStaged = getStagedSlice(sub.awsArchitectureDataBase64, params.uploadId);
+      const evStaged = getStagedSlice(sub.awsEvidenceDataBase64, params.uploadId);
+
+      sub.projectTitle = params.projectTitle;
+      sub.projectDescription = params.projectDescription;
+      sub.githubUrl = params.githubUrl;
+      sub.demoUrl = params.demoUrl;
+      sub.awsServices = params.awsServices;
+      sub.awsServicePurposes = params.awsServicePurposes;
+      sub.awsIntegrationExplanation = params.awsIntegrationExplanation;
+      sub.awsDocumentation = params.awsDocumentation;
+      sub.awsDocumentationUrl = params.awsDocumentationUrl;
+      if (params.awsArchitectureFile) sub.awsArchitectureFile = params.awsArchitectureFile;
+      if (params.awsEvidenceFile) sub.awsEvidenceFile = params.awsEvidenceFile;
+      sub.storageDataBase64 = pptStaged;
+      if (archStaged !== null) sub.awsArchitectureDataBase64 = archStaged;
+      if (evStaged !== null) sub.awsEvidenceDataBase64 = evStaged;
+      sub.fileName = params.fileName;
+      sub.mimeType = params.mimeType;
+      sub.sizeBytes = params.sizeBytes;
+      sub.storageProvider = 'DB_INLINE';
+      sub.s3Bucket = null;
+      sub.s3Key = null;
+      sub.uploadedByEmail = params.uploadedByEmail;
+      sub.notes = params.notes;
+      sub.status = 'SUBMITTED';
+      sub.submittedAt = params.now;
+      sub.updatedAt = params.now;
+
+      reg.round1Status = 'SUBMITTED';
+      reg.pptSubmittedAt = params.now;
+      reg.pptFileName = params.fileName;
+      reg.awsServices = params.awsServices;
+      if (params.projectTitle) reg.projectTitle = params.projectTitle;
+      if (params.projectDescription) reg.projectDescription = params.projectDescription;
+      if (params.githubUrl) reg.githubUrl = params.githubUrl;
+      if (params.demoUrl) reg.demoUrl = params.demoUrl;
+      reg.updatedAt = params.now;
+      return { committed: true, hadPreviousSubmission: hadPrev };
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      return sql.begin(async (tx: typeof sql) => {
+        const existingRows = await tx`
+          SELECT status FROM ic27_round1_submissions
+          WHERE registration_id = ${params.registrationId}
+            AND strpos(storage_data_base64, ${marker}) > 0
+          FOR UPDATE
+        `;
+        if (existingRows.length === 0) {
+          return { committed: false, hadPreviousSubmission: false };
+        }
+        const hadPreviousSubmission = String(existingRows[0].status) !== 'NOT_SUBMITTED';
+
+        await tx`
+          UPDATE ic27_round1_submissions
+          SET project_title = ${params.projectTitle},
+              project_description = ${params.projectDescription},
+              github_url = ${params.githubUrl},
+              demo_url = ${params.demoUrl},
+              aws_services = ${sql.json(params.awsServices)},
+              aws_service_purposes = ${sql.json(params.awsServicePurposes)},
+              aws_integration_explanation = ${params.awsIntegrationExplanation},
+              aws_documentation = ${params.awsDocumentation},
+              aws_documentation_url = ${params.awsDocumentationUrl},
+              aws_architecture_file = CASE WHEN ${Boolean(params.awsArchitectureFile)} THEN ${params.awsArchitectureFile ? sql.json(params.awsArchitectureFile) : null} ELSE aws_architecture_file END,
+              aws_architecture_data_base64 = CASE WHEN strpos(aws_architecture_data_base64, ${marker}) > 0 THEN split_part(aws_architecture_data_base64, ${marker}, 2) ELSE aws_architecture_data_base64 END,
+              aws_evidence_file = CASE WHEN ${Boolean(params.awsEvidenceFile)} THEN ${params.awsEvidenceFile ? sql.json(params.awsEvidenceFile) : null} ELSE aws_evidence_file END,
+              aws_evidence_data_base64 = CASE WHEN strpos(aws_evidence_data_base64, ${marker}) > 0 THEN split_part(aws_evidence_data_base64, ${marker}, 2) ELSE aws_evidence_data_base64 END,
+              file_name = ${params.fileName},
+              mime_type = ${params.mimeType},
+              size_bytes = ${params.sizeBytes},
+              storage_provider = 'DB_INLINE',
+              s3_bucket = NULL,
+              s3_key = NULL,
+              storage_data_base64 = split_part(storage_data_base64, ${marker}, 2),
+              uploaded_by_email = ${params.uploadedByEmail},
+              notes = ${params.notes},
+              status = 'SUBMITTED',
+              submitted_at = ${params.now},
+              updated_at = ${params.now}
+          WHERE registration_id = ${params.registrationId}
+            AND strpos(storage_data_base64, ${marker}) > 0
+        `;
+
+        await tx`
+          UPDATE ic27_registrations
+          SET round1_status = 'SUBMITTED',
+              ppt_submitted_at = ${params.now},
+              ppt_file_name = ${params.fileName},
+              aws_services = ${sql.json(params.awsServices)},
+              project_title = CASE WHEN ${params.projectTitle.length > 0} THEN ${params.projectTitle} ELSE project_title END,
+              project_description = CASE WHEN ${params.projectDescription.length > 0} THEN ${params.projectDescription} ELSE project_description END,
+              github_url = CASE WHEN ${params.githubUrl.length > 0} THEN ${params.githubUrl} ELSE github_url END,
+              demo_url = CASE WHEN ${params.demoUrl.length > 0} THEN ${params.demoUrl} ELSE demo_url END,
+              updated_at = ${params.now}
+          WHERE id = ${params.registrationId}
+        `;
+
+        return { committed: true, hadPreviousSubmission };
+      });
+    }
+
+    return withCollectionLock(FILES.submissions, async () => {
+      const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+      const sub = list.find((s) => s.registrationId === params.registrationId);
+      if (!sub) return { committed: false, hadPreviousSubmission: false };
+      const pptStaged = getStagedSlice(sub.storageDataBase64, params.uploadId);
+      if (pptStaged === null) return { committed: false, hadPreviousSubmission: false };
+      const hadPrev = sub.status !== 'NOT_SUBMITTED';
+      const archStaged = getStagedSlice(sub.awsArchitectureDataBase64, params.uploadId);
+      const evStaged = getStagedSlice(sub.awsEvidenceDataBase64, params.uploadId);
+      sub.projectTitle = params.projectTitle;
+      sub.projectDescription = params.projectDescription;
+      sub.githubUrl = params.githubUrl;
+      sub.demoUrl = params.demoUrl;
+      sub.awsServices = params.awsServices;
+      sub.awsServicePurposes = params.awsServicePurposes;
+      sub.awsIntegrationExplanation = params.awsIntegrationExplanation;
+      sub.awsDocumentation = params.awsDocumentation;
+      sub.awsDocumentationUrl = params.awsDocumentationUrl;
+      if (params.awsArchitectureFile) sub.awsArchitectureFile = params.awsArchitectureFile;
+      if (params.awsEvidenceFile) sub.awsEvidenceFile = params.awsEvidenceFile;
+      sub.storageDataBase64 = pptStaged;
+      if (archStaged !== null) sub.awsArchitectureDataBase64 = archStaged;
+      if (evStaged !== null) sub.awsEvidenceDataBase64 = evStaged;
+      sub.fileName = params.fileName;
+      sub.mimeType = params.mimeType;
+      sub.sizeBytes = params.sizeBytes;
+      sub.storageProvider = 'DB_INLINE';
+      sub.s3Bucket = null;
+      sub.s3Key = null;
+      sub.uploadedByEmail = params.uploadedByEmail;
+      sub.notes = params.notes;
+      sub.status = 'SUBMITTED';
+      sub.submittedAt = params.now;
+      sub.updatedAt = params.now;
+      await writeJsonFile(FILES.submissions, list);
+      return { committed: true, hadPreviousSubmission: hadPrev };
+    });
+  },
+
+  /**
+   * Cleans up an aborted/failed staged upload without touching committed submission bytes.
+   */
+  async abortRound1ChunkedUpload(params: {
+    registrationId: string;
+    uploadId: string;
+  }): Promise<void> {
+    const marker = `${STAGE_MARKER_PREFIX}${params.uploadId}:`;
+    if (memoryModeEnabled) {
+      const idx = memoryStore.submissions.findIndex((s) => s.registrationId === params.registrationId);
+      if (idx < 0) return;
+      const sub = memoryStore.submissions[idx];
+      if (!sub.storageDataBase64.includes(marker)) return;
+      if (sub.status === 'NOT_SUBMITTED') {
+        memoryStore.submissions.splice(idx, 1);
+      } else {
+        sub.storageDataBase64 = stripStageMarker(sub.storageDataBase64);
+        sub.awsArchitectureDataBase64 = stripStageMarker(sub.awsArchitectureDataBase64);
+        sub.awsEvidenceDataBase64 = stripStageMarker(sub.awsEvidenceDataBase64);
+      }
+      return;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      await sql`
+        DELETE FROM ic27_round1_submissions
+        WHERE registration_id = ${params.registrationId}
+          AND status = 'NOT_SUBMITTED'
+          AND strpos(storage_data_base64, ${marker}) > 0
+      `;
+      await sql`
+        UPDATE ic27_round1_submissions
+        SET storage_data_base64 = split_part(storage_data_base64, ${marker}, 1),
+            aws_architecture_data_base64 = CASE WHEN strpos(aws_architecture_data_base64, ${marker}) > 0 THEN split_part(aws_architecture_data_base64, ${marker}, 1) ELSE aws_architecture_data_base64 END,
+            aws_evidence_data_base64 = CASE WHEN strpos(aws_evidence_data_base64, ${marker}) > 0 THEN split_part(aws_evidence_data_base64, ${marker}, 1) ELSE aws_evidence_data_base64 END
+        WHERE registration_id = ${params.registrationId}
+          AND strpos(storage_data_base64, ${marker}) > 0
+      `;
+      return;
+    }
+    await withCollectionLock(FILES.submissions, async () => {
+      const list = await readJsonFile<Round1SubmissionRecord[]>(FILES.submissions, []);
+      const idx = list.findIndex((s) => s.registrationId === params.registrationId);
+      if (idx < 0) return;
+      const sub = list[idx];
+      if (!sub.storageDataBase64.includes(marker)) return;
+      if (sub.status === 'NOT_SUBMITTED') {
+        list.splice(idx, 1);
+      } else {
+        sub.storageDataBase64 = stripStageMarker(sub.storageDataBase64);
+        sub.awsArchitectureDataBase64 = stripStageMarker(sub.awsArchitectureDataBase64);
+        sub.awsEvidenceDataBase64 = stripStageMarker(sub.awsEvidenceDataBase64);
+      }
+      await writeJsonFile(FILES.submissions, list);
+    });
   },
 
   async listRegistrations(): Promise<InnovationRegistration[]> {

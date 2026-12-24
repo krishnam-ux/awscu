@@ -40,6 +40,7 @@ import type {
   ChallengeThemeId,
   CouponRecord,
   EmailOtpRecord,
+  InnovationChallengeSettings,
   InnovationParticipant,
   InnovationRegistration,
   JudgingRubricScores,
@@ -2398,6 +2399,613 @@ export async function submitRound1Presentation(params: {
   };
 
   return { submission: meta, registration: toPublicConfirmationView(reg) };
+}
+
+export const IC27_UPLOAD_CHUNK_RAW_BYTES = 2_097_150; // 699,050 * 3 -> padding-free base64 chunks (~2.0 MB raw, ~2.8 MB b64)
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+const PURE_BASE64_RE = /^[A-Za-z0-9+/=]+$/;
+
+function decodedBytesFromBase64(b64Len: number, tail: string): number {
+  if (b64Len <= 0) return 0;
+  let pad = 0;
+  if (tail.endsWith('==')) pad = 2;
+  else if (tail.endsWith('=')) pad = 1;
+  return Math.max(0, Math.floor((b64Len * 3) / 4) - pad);
+}
+
+async function authorizeRound1Team(params: {
+  registrationId?: string;
+  sessionToken?: string | null;
+  registrationCode?: string;
+  leaderEmail?: string;
+  requireOpenAndUnlocked?: boolean;
+}): Promise<{ reg: InnovationRegistration; settings: InnovationChallengeSettings }> {
+  const settings = await innovationChallengeDb.getSettings();
+  if (params.requireOpenAndUnlocked !== false && !settings.pptSubmissionsOpen) {
+    throw new ServiceError(
+      'Round 1 PPT submissions are currently closed by the organizers.',
+      403,
+      'SUBMISSIONS_CLOSED'
+    );
+  }
+
+  let reg: InnovationRegistration | null = null;
+  if (params.registrationId && params.sessionToken) {
+    reg = await getAuthorizedSession(params.registrationId, params.sessionToken);
+  } else if (params.registrationCode && params.leaderEmail) {
+    const candidate = await innovationChallengeDb.getRegistrationByCode(params.registrationCode);
+    const leader = candidate?.participants.find((p) => p.role === 'LEADER');
+    if (!candidate || !leader || leader.email.toLowerCase() !== normalizeEmail(params.leaderEmail)) {
+      throw new ServiceError(
+        'No confirmed team matched that Registration ID and Team Leader email.',
+        403,
+        'TEAM_AUTH_FAILED'
+      );
+    }
+    reg = candidate;
+  } else {
+    throw new ServiceError(
+      'Provide your active registration session or Registration ID with Team Leader email.',
+      401,
+      'UNAUTHORIZED_SUBMISSION'
+    );
+  }
+
+  if (reg.status !== 'CONFIRMED') {
+    throw new ServiceError(
+      'Only confirmed teams can submit a Round 1 presentation.',
+      403,
+      'TEAM_NOT_CONFIRMED'
+    );
+  }
+
+  if (
+    params.requireOpenAndUnlocked !== false &&
+    (reg.round1Status === 'SHORTLISTED' || reg.round1Status === 'REJECTED')
+  ) {
+    throw new ServiceError(
+      'Your Round 1 submission has already been evaluated and is locked.',
+      409,
+      'SUBMISSION_LOCKED'
+    );
+  }
+
+  return { reg, settings };
+}
+
+function validateAndNormalizeSubmissionMetadata(params: {
+  reg: InnovationRegistration;
+  existingMeta: Round1SubmissionMeta | null;
+  notes?: string;
+  projectTitle?: string;
+  projectDescription?: string;
+  githubUrl?: string;
+  demoUrl?: string;
+  awsServices?: string[];
+  awsServicePurposes?: AwsServiceEntry[];
+  awsIntegrationExplanation?: string;
+  awsDocumentation?: string;
+  awsDocumentationUrl?: string;
+  hasArchitecture: boolean;
+  hasEvidence: boolean;
+}) {
+  const githubUrl = sanitizeOptionalHttpUrl(params.githubUrl, 'GitHub repository URL');
+  const demoUrl = sanitizeOptionalHttpUrl(params.demoUrl, 'Prototype / live demo URL');
+  const awsDocumentationUrl = sanitizeOptionalHttpUrl(params.awsDocumentationUrl, 'AWS documentation URL');
+  const projectTitle = sanitizePlainText(params.projectTitle || params.reg.projectTitle || '', 180);
+  const projectDescription = sanitizePlainText(params.projectDescription || params.reg.projectDescription || '', 1200);
+  const notes = sanitizePlainText(params.notes || '', 600);
+
+  const awsServices = Array.from(
+    new Set(
+      (Array.isArray(params.awsServices) ? params.awsServices : [])
+        .map((s) => sanitizePlainText(s, 80))
+        .filter(Boolean)
+    )
+  ).slice(0, 25);
+
+  if (awsServices.length === 0) {
+    throw new ServiceError(
+      'Mandatory AWS Integration: select or specify at least one AWS service used in your project.',
+      400,
+      'AWS_SERVICES_REQUIRED'
+    );
+  }
+
+  const rawPurposes = Array.isArray(params.awsServicePurposes) ? params.awsServicePurposes : [];
+  const purposeMap = new Map<string, string>();
+  for (const item of rawPurposes) {
+    const svc = sanitizePlainText(item?.service || '', 80);
+    const purp = sanitizePlainText(item?.purpose || '', 400);
+    if (svc && purp) purposeMap.set(svc.toLowerCase(), purp);
+  }
+  const awsServicePurposes: AwsServiceEntry[] = [];
+  for (const svc of awsServices) {
+    const purpose = purposeMap.get(svc.toLowerCase()) || '';
+    if (purpose.length < 5) {
+      throw new ServiceError(
+        `Mandatory AWS Integration: describe the purpose of "${svc}" in your project.`,
+        400,
+        'AWS_SERVICE_PURPOSE_REQUIRED'
+      );
+    }
+    assertNoAwsCredentialsInText(purpose, `Purpose for ${svc}`);
+    awsServicePurposes.push({ service: svc, purpose });
+  }
+
+  const awsIntegrationExplanation = sanitizePlainText(params.awsIntegrationExplanation || '', 2500);
+  if (awsIntegrationExplanation.length < 15) {
+    throw new ServiceError(
+      'Mandatory AWS Integration: explain how AWS services are integrated into your project (minimum 15 characters).',
+      400,
+      'AWS_EXPLANATION_REQUIRED'
+    );
+  }
+
+  const awsDocumentation = sanitizePlainText(params.awsDocumentation || '', 1500);
+  if (!awsDocumentation && !awsDocumentationUrl) {
+    throw new ServiceError(
+      'Mandatory AWS Integration: provide project documentation details or a documentation link (PPT/README notes).',
+      400,
+      'AWS_DOCUMENTATION_REQUIRED'
+    );
+  }
+
+  assertNoAwsCredentialsInText(awsIntegrationExplanation, 'AWS integration explanation');
+  assertNoAwsCredentialsInText(awsDocumentation, 'AWS documentation');
+  assertNoAwsCredentialsInText(projectDescription, 'Project description');
+  assertNoAwsCredentialsInText(notes, 'Reviewer notes');
+
+  if (!params.hasArchitecture && !params.existingMeta?.awsArchitectureFile) {
+    throw new ServiceError(
+      'Mandatory AWS Integration: upload your AWS architecture diagram or workflow (PNG, JPG, WebP, or PDF).',
+      400,
+      'AWS_ARCHITECTURE_REQUIRED'
+    );
+  }
+  if (!params.hasEvidence && !params.existingMeta?.awsEvidenceFile) {
+    throw new ServiceError(
+      'Mandatory AWS Integration: upload sanitized integration evidence (screenshot or PDF).',
+      400,
+      'AWS_EVIDENCE_REQUIRED'
+    );
+  }
+
+  return {
+    githubUrl,
+    demoUrl,
+    awsDocumentationUrl,
+    projectTitle,
+    projectDescription,
+    notes,
+    awsServices,
+    awsServicePurposes,
+    awsIntegrationExplanation,
+    awsDocumentation,
+  };
+}
+
+function validateFileExtensionAndSize(params: {
+  fileName: string;
+  sizeBytes: number;
+  allowed: Record<string, string>;
+  maxFileSizeMb: number;
+  label: string;
+  invalidTypeCode: string;
+  tooLargeCode: string;
+}): { safeFileName: string; mimeType: string; sizeBytes: number } {
+  const safeFileName = sanitizeFileName(params.fileName);
+  const dotIdx = safeFileName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? safeFileName.slice(dotIdx).toLowerCase() : '';
+  const canonicalMime = params.allowed[ext];
+  if (!canonicalMime) {
+    throw new ServiceError(
+      `Unsupported format for ${params.label}.`,
+      400,
+      params.invalidTypeCode
+    );
+  }
+  const sizeBytes = Math.round(Number(params.sizeBytes) || 0);
+  const maxBytes = Math.max(1, params.maxFileSizeMb) * 1024 * 1024;
+  if (sizeBytes <= 0) {
+    throw new ServiceError(`${params.label} is empty.`, 400, 'EMPTY_FILE');
+  }
+  if (sizeBytes > maxBytes) {
+    throw new ServiceError(
+      `${params.label} exceeds the maximum allowed size of ${params.maxFileSizeMb} MB.`,
+      400,
+      params.tooLargeCode
+    );
+  }
+  return { safeFileName, mimeType: canonicalMime, sizeBytes };
+}
+
+export async function initRound1ChunkedUploadService(params: {
+  registrationId?: string;
+  registrationCode?: string;
+  leaderEmail?: string;
+  sessionToken?: string | null;
+  fileName: string;
+  fileSizeBytes: number;
+  architectureMeta?: { fileName: string; sizeBytes: number } | null;
+  evidenceMeta?: { fileName: string; sizeBytes: number } | null;
+  notes?: string;
+  projectTitle?: string;
+  projectDescription?: string;
+  githubUrl?: string;
+  demoUrl?: string;
+  awsServices?: string[];
+  awsServicePurposes?: AwsServiceEntry[];
+  awsIntegrationExplanation?: string;
+  awsDocumentation?: string;
+  awsDocumentationUrl?: string;
+}): Promise<{ uploadId: string; chunkSizeBytes: number; maxFileSizeMb: number }> {
+  const { reg, settings } = await authorizeRound1Team(params);
+  const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+
+  const pptCheck = validateFileExtensionAndSize({
+    fileName: params.fileName,
+    sizeBytes: params.fileSizeBytes,
+    allowed: ALLOWED_PPT_EXTENSIONS,
+    maxFileSizeMb: settings.pptMaxFileSizeMb,
+    label: 'Presentation file (PPT, PPTX, or PDF)',
+    invalidTypeCode: 'INVALID_FILE_TYPE',
+    tooLargeCode: 'FILE_TOO_LARGE',
+  });
+
+  if (params.architectureMeta) {
+    validateFileExtensionAndSize({
+      fileName: params.architectureMeta.fileName,
+      sizeBytes: params.architectureMeta.sizeBytes,
+      allowed: ALLOWED_AWS_ASSET_EXTENSIONS,
+      maxFileSizeMb: Math.min(10, settings.pptMaxFileSizeMb),
+      label: 'AWS architecture diagram (PNG, JPG, WebP, or PDF)',
+      invalidTypeCode: 'INVALID_AWS_ASSET_TYPE',
+      tooLargeCode: 'AWS_ASSET_TOO_LARGE',
+    });
+  }
+  if (params.evidenceMeta) {
+    validateFileExtensionAndSize({
+      fileName: params.evidenceMeta.fileName,
+      sizeBytes: params.evidenceMeta.sizeBytes,
+      allowed: ALLOWED_AWS_ASSET_EXTENSIONS,
+      maxFileSizeMb: Math.min(10, settings.pptMaxFileSizeMb),
+      label: 'AWS integration evidence (PNG, JPG, WebP, or PDF)',
+      invalidTypeCode: 'INVALID_AWS_ASSET_TYPE',
+      tooLargeCode: 'AWS_ASSET_TOO_LARGE',
+    });
+  }
+
+  validateAndNormalizeSubmissionMetadata({
+    reg,
+    existingMeta,
+    notes: params.notes,
+    projectTitle: params.projectTitle,
+    projectDescription: params.projectDescription,
+    githubUrl: params.githubUrl,
+    demoUrl: params.demoUrl,
+    awsServices: params.awsServices,
+    awsServicePurposes: params.awsServicePurposes,
+    awsIntegrationExplanation: params.awsIntegrationExplanation,
+    awsDocumentation: params.awsDocumentation,
+    awsDocumentationUrl: params.awsDocumentationUrl,
+    hasArchitecture: Boolean(params.architectureMeta),
+    hasEvidence: Boolean(params.evidenceMeta),
+  });
+
+  const uploadId = makeId('up').replace(/[^a-zA-Z0-9_-]/g, '');
+  const leaderEmail = reg.participants.find((p) => p.role === 'LEADER')?.email || '';
+  const now = new Date().toISOString();
+
+  await innovationChallengeDb.initRound1ChunkedUpload({
+    id: existingMeta?.id || makeId('ic27_r1'),
+    registrationId: reg.id,
+    registrationCode: reg.registrationCode || reg.id,
+    uploadId,
+    fileName: pptCheck.safeFileName,
+    mimeType: pptCheck.mimeType,
+    sizeBytes: pptCheck.sizeBytes,
+    uploadedByEmail: leaderEmail,
+    hasArchitecture: Boolean(params.architectureMeta),
+    hasEvidence: Boolean(params.evidenceMeta),
+    now,
+  });
+
+  return {
+    uploadId,
+    chunkSizeBytes: IC27_UPLOAD_CHUNK_RAW_BYTES,
+    maxFileSizeMb: settings.pptMaxFileSizeMb,
+  };
+}
+
+export async function appendRound1UploadChunkService(params: {
+  registrationId?: string;
+  registrationCode?: string;
+  leaderEmail?: string;
+  sessionToken?: string | null;
+  uploadId: string;
+  asset: 'ppt' | 'architecture' | 'evidence';
+  expectedOffset: number;
+  chunkBase64: string;
+}): Promise<{ ok: true; alreadyReceived: boolean }> {
+  if (!UPLOAD_ID_RE.test(params.uploadId)) {
+    throw new ServiceError('Invalid upload session ID.', 400, 'INVALID_UPLOAD_ID');
+  }
+  if (!params.chunkBase64 || params.chunkBase64.length > 3_500_000 || !PURE_BASE64_RE.test(params.chunkBase64)) {
+    throw new ServiceError('Invalid upload chunk payload.', 400, 'INVALID_CHUNK');
+  }
+  const expectedOffset = Math.max(0, Math.round(Number(params.expectedOffset) || 0));
+
+  const { reg, settings } = await authorizeRound1Team(params);
+  const maxBytes =
+    params.asset === 'ppt'
+      ? Math.max(1, settings.pptMaxFileSizeMb) * 1024 * 1024
+      : Math.min(10, settings.pptMaxFileSizeMb) * 1024 * 1024;
+  // Base64 length upper bound = ceil(maxBytes / 3) * 4
+  const maxBase64Length = Math.ceil(maxBytes / 3) * 4;
+
+  const status = await innovationChallengeDb.appendRound1UploadChunk({
+    registrationId: reg.id,
+    uploadId: params.uploadId,
+    asset: params.asset,
+    expectedOffset,
+    chunkBase64: params.chunkBase64,
+    maxBase64Length,
+  });
+
+  if (status === 'EXPIRED') {
+    throw new ServiceError('Upload session expired or was replaced. Please retry your upload.', 409, 'UPLOAD_SESSION_EXPIRED');
+  }
+  if (status === 'TOO_LARGE') {
+    await innovationChallengeDb.abortRound1ChunkedUpload({ registrationId: reg.id, uploadId: params.uploadId });
+    throw new ServiceError(
+      `Uploaded ${params.asset} exceeds the maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+      400,
+      'FILE_TOO_LARGE'
+    );
+  }
+  if (status === 'CONFLICT') {
+    throw new ServiceError('Chunk offset conflict detected. Please retry your upload.', 409, 'CHUNK_OUT_OF_ORDER');
+  }
+
+  return { ok: true, alreadyReceived: status === 'ALREADY_RECEIVED' };
+}
+
+export async function finalizeRound1ChunkedUploadService(params: {
+  registrationId?: string;
+  registrationCode?: string;
+  leaderEmail?: string;
+  sessionToken?: string | null;
+  uploadId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  architectureMeta?: { fileName: string; sizeBytes: number } | null;
+  evidenceMeta?: { fileName: string; sizeBytes: number } | null;
+  notes?: string;
+  projectTitle?: string;
+  projectDescription?: string;
+  githubUrl?: string;
+  demoUrl?: string;
+  awsServices?: string[];
+  awsServicePurposes?: AwsServiceEntry[];
+  awsIntegrationExplanation?: string;
+  awsDocumentation?: string;
+  awsDocumentationUrl?: string;
+  ipAddress: string;
+}): Promise<{ submission: Round1SubmissionMeta; registration: PublicConfirmationView }> {
+  if (!UPLOAD_ID_RE.test(params.uploadId)) {
+    throw new ServiceError('Invalid upload session ID.', 400, 'INVALID_UPLOAD_ID');
+  }
+
+  const { reg, settings } = await authorizeRound1Team(params);
+  const existingMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+
+  const pptCheck = validateFileExtensionAndSize({
+    fileName: params.fileName,
+    sizeBytes: params.fileSizeBytes,
+    allowed: ALLOWED_PPT_EXTENSIONS,
+    maxFileSizeMb: settings.pptMaxFileSizeMb,
+    label: 'Presentation file (PPT, PPTX, or PDF)',
+    invalidTypeCode: 'INVALID_FILE_TYPE',
+    tooLargeCode: 'FILE_TOO_LARGE',
+  });
+  const archCheck = params.architectureMeta
+    ? validateFileExtensionAndSize({
+        fileName: params.architectureMeta.fileName,
+        sizeBytes: params.architectureMeta.sizeBytes,
+        allowed: ALLOWED_AWS_ASSET_EXTENSIONS,
+        maxFileSizeMb: Math.min(10, settings.pptMaxFileSizeMb),
+        label: 'AWS architecture diagram',
+        invalidTypeCode: 'INVALID_AWS_ASSET_TYPE',
+        tooLargeCode: 'AWS_ASSET_TOO_LARGE',
+      })
+    : null;
+  const evCheck = params.evidenceMeta
+    ? validateFileExtensionAndSize({
+        fileName: params.evidenceMeta.fileName,
+        sizeBytes: params.evidenceMeta.sizeBytes,
+        allowed: ALLOWED_AWS_ASSET_EXTENSIONS,
+        maxFileSizeMb: Math.min(10, settings.pptMaxFileSizeMb),
+        label: 'AWS integration evidence',
+        invalidTypeCode: 'INVALID_AWS_ASSET_TYPE',
+        tooLargeCode: 'AWS_ASSET_TOO_LARGE',
+      })
+    : null;
+
+  const metaFields = validateAndNormalizeSubmissionMetadata({
+    reg,
+    existingMeta,
+    notes: params.notes,
+    projectTitle: params.projectTitle,
+    projectDescription: params.projectDescription,
+    githubUrl: params.githubUrl,
+    demoUrl: params.demoUrl,
+    awsServices: params.awsServices,
+    awsServicePurposes: params.awsServicePurposes,
+    awsIntegrationExplanation: params.awsIntegrationExplanation,
+    awsDocumentation: params.awsDocumentation,
+    awsDocumentationUrl: params.awsDocumentationUrl,
+    hasArchitecture: Boolean(archCheck),
+    hasEvidence: Boolean(evCheck),
+  });
+
+  const heads = await innovationChallengeDb.getRound1StagedAssetHeads({
+    registrationId: reg.id,
+    uploadId: params.uploadId,
+  });
+  if (!heads || !heads.ppt.present) {
+    throw new ServiceError('Upload session expired or missing presentation data. Please re-upload.', 409, 'UPLOAD_SESSION_EXPIRED');
+  }
+
+  const verifyHeadAndSize = (
+    staged: { present: boolean; headBase64: string; b64Len: number; tail: string },
+    expected: { safeFileName: string; mimeType: string; sizeBytes: number },
+    label: string,
+    invalidSigCode: string
+  ) => {
+    const actualBytes = decodedBytesFromBase64(staged.b64Len, staged.tail);
+    if (actualBytes !== expected.sizeBytes) {
+      throw new ServiceError(
+        `${label} upload was incomplete (received ${actualBytes} of ${expected.sizeBytes} bytes). Please retry.`,
+        400,
+        'UPLOAD_SIZE_MISMATCH'
+      );
+    }
+    const headBuf = Buffer.from(staged.headBase64, 'base64');
+    if (!verifyUploadedFileMagicBytes(headBuf, expected.mimeType)) {
+      throw new ServiceError(
+        `${label} content does not match its declared file type.`,
+        400,
+        invalidSigCode
+      );
+    }
+  };
+
+  try {
+    verifyHeadAndSize(heads.ppt, pptCheck, 'Presentation file', 'INVALID_FILE_SIGNATURE');
+    if (archCheck) {
+      if (!heads.architecture.present) {
+        throw new ServiceError('AWS architecture diagram upload is missing. Please retry.', 400, 'AWS_ARCHITECTURE_REQUIRED');
+      }
+      verifyHeadAndSize(heads.architecture, archCheck, 'AWS architecture diagram', 'INVALID_AWS_ASSET_SIGNATURE');
+    }
+    if (evCheck) {
+      if (!heads.evidence.present) {
+        throw new ServiceError('AWS integration evidence upload is missing. Please retry.', 400, 'AWS_EVIDENCE_REQUIRED');
+      }
+      verifyHeadAndSize(heads.evidence, evCheck, 'AWS integration evidence', 'INVALID_AWS_ASSET_SIGNATURE');
+    }
+  } catch (err) {
+    await innovationChallengeDb.abortRound1ChunkedUpload({ registrationId: reg.id, uploadId: params.uploadId }).catch(() => null);
+    throw err;
+  }
+
+  const now = new Date().toISOString();
+  const leaderEmail = reg.participants.find((p) => p.role === 'LEADER')?.email || '';
+  const regCode = reg.registrationCode || reg.id;
+
+  const archMeta: AwsAssetMeta | null = archCheck
+    ? {
+        fileName: archCheck.safeFileName,
+        mimeType: archCheck.mimeType,
+        sizeBytes: archCheck.sizeBytes,
+        storageProvider: 'DB_INLINE',
+        s3Bucket: null,
+        s3Key: null,
+      }
+    : null;
+  const evMeta: AwsAssetMeta | null = evCheck
+    ? {
+        fileName: evCheck.safeFileName,
+        mimeType: evCheck.mimeType,
+        sizeBytes: evCheck.sizeBytes,
+        storageProvider: 'DB_INLINE',
+        s3Bucket: null,
+        s3Key: null,
+      }
+    : null;
+
+  const finalized = await innovationChallengeDb.finalizeRound1ChunkedUpload({
+    registrationId: reg.id,
+    uploadId: params.uploadId,
+    fileName: pptCheck.safeFileName,
+    mimeType: pptCheck.mimeType,
+    sizeBytes: pptCheck.sizeBytes,
+    uploadedByEmail: leaderEmail,
+    notes: metaFields.notes,
+    projectTitle: metaFields.projectTitle,
+    projectDescription: metaFields.projectDescription,
+    githubUrl: metaFields.githubUrl,
+    demoUrl: metaFields.demoUrl,
+    awsServices: metaFields.awsServices,
+    awsServicePurposes: metaFields.awsServicePurposes,
+    awsIntegrationExplanation: metaFields.awsIntegrationExplanation,
+    awsDocumentation: metaFields.awsDocumentation,
+    awsDocumentationUrl: metaFields.awsDocumentationUrl,
+    awsArchitectureFile: archMeta,
+    awsEvidenceFile: evMeta,
+    now,
+  });
+
+  if (!finalized.committed) {
+    throw new ServiceError('Upload session expired or already finalized. Please refresh to verify status.', 409, 'UPLOAD_SESSION_EXPIRED');
+  }
+
+  const committedMeta = await innovationChallengeDb.getRound1Submission(reg.id, false);
+  reg.round1Status = 'SUBMITTED';
+  reg.pptSubmittedAt = now;
+  reg.pptFileName = pptCheck.safeFileName;
+  reg.awsServices = metaFields.awsServices;
+  if (metaFields.projectTitle) reg.projectTitle = metaFields.projectTitle;
+  if (metaFields.projectDescription) reg.projectDescription = metaFields.projectDescription;
+  if (metaFields.githubUrl) reg.githubUrl = metaFields.githubUrl;
+  if (metaFields.demoUrl) reg.demoUrl = metaFields.demoUrl;
+  reg.updatedAt = now;
+
+  if (committedMeta) {
+    await sendProjectSubmissionConfirmationEmail(reg, {
+      ...committedMeta,
+      storageDataBase64: '',
+      awsArchitectureDataBase64: '',
+      awsEvidenceDataBase64: '',
+    }).catch(() => null);
+  }
+
+  await logAudit({
+    registrationId: reg.id,
+    action: finalized.hadPreviousSubmission ? 'ROUND1_PPT_REPLACED' : 'ROUND1_PPT_SUBMITTED',
+    actor: leaderEmail || 'LEADER',
+    actorType: 'PARTICIPANT',
+    details: `Project submission "${pptCheck.safeFileName}" (${Math.round(pptCheck.sizeBytes / 1024)} KB, chunked=true, storage=DB_INLINE, AWS=${metaFields.awsServices.join(', ')}) uploaded for ${regCode}`,
+    metadata: {
+      fileName: pptCheck.safeFileName,
+      mimeType: pptCheck.mimeType,
+      sizeBytes: pptCheck.sizeBytes,
+      storageProvider: 'DB_INLINE',
+      chunked: true,
+      githubUrl: metaFields.githubUrl,
+      demoUrl: metaFields.demoUrl,
+      awsServices: metaFields.awsServices,
+    },
+    ipAddress: params.ipAddress,
+  }).catch(() => null);
+
+  return {
+    submission: committedMeta as Round1SubmissionMeta,
+    registration: toPublicConfirmationView(reg),
+  };
+}
+
+export async function abortRound1ChunkedUploadService(params: {
+  registrationId?: string;
+  registrationCode?: string;
+  leaderEmail?: string;
+  sessionToken?: string | null;
+  uploadId: string;
+}): Promise<void> {
+  if (!UPLOAD_ID_RE.test(params.uploadId)) return;
+  const { reg } = await authorizeRound1Team({ ...params, requireOpenAndUnlocked: false });
+  await innovationChallengeDb.abortRound1ChunkedUpload({ registrationId: reg.id, uploadId: params.uploadId });
 }
 
 export async function reviewRound1AndRound2(params: {
