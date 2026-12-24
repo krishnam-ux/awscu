@@ -126,20 +126,37 @@ export function calculateTeamFeeServerSide(
       ? Math.round(configuredFee)
       : DEFAULT_EXTERNAL_TEAM_FEE_INR;
 
-  const rawDiscount = appliedCoupon && appliedCoupon.discountInr > 0 ? Math.round(appliedCoupon.discountInr) : 0;
-  // Never allow negative payable amount
-  const discountAmountInr = Math.min(rawDiscount, originalAmountInr);
-  const feeAmountInr = Math.max(0, originalAmountInr - discountAmountInr);
+  let discountAmountInr = 0;
+  let couponCode: string | null = null;
+  if (appliedCoupon) {
+    const rawDiscount = Number(appliedCoupon.discountInr);
+    if (!Number.isFinite(rawDiscount) || rawDiscount < 0) {
+      throw new Error('Invalid coupon discount amount.');
+    }
+    discountAmountInr = Math.round(rawDiscount);
+    if (discountAmountInr >= originalAmountInr) {
+      throw new Error('Coupon discount cannot reduce an external team registration fee to zero or below.');
+    }
+    if (discountAmountInr > 0) {
+      couponCode = appliedCoupon.code.trim().toUpperCase();
+    }
+  }
+
+  const feeAmountInr = originalAmountInr - discountAmountInr;
+  const feeAmountPaise = feeAmountInr * 100;
+  if (feeAmountInr < 1 || feeAmountPaise < 100) {
+    throw new Error('Calculated payable amount for external teams must be at least INR 1 (100 paise).');
+  }
 
   return {
     internalFeeTier: 'EXTERNAL_STANDARD_FEE',
     originalAmountInr,
-    couponCode: appliedCoupon && discountAmountInr > 0 ? appliedCoupon.code.toUpperCase() : null,
+    couponCode,
     discountAmountInr,
     feeAmountInr,
-    feeAmountPaise: feeAmountInr * 100,
+    feeAmountPaise,
     currency: 'INR',
-    requiresPayment: feeAmountInr > 0,
+    requiresPayment: true,
     approvedDomainMatchCount: matchedCount,
   };
 }

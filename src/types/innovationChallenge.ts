@@ -96,6 +96,7 @@ export interface CouponRecord {
   active: boolean;
   usageLimit: number | null; // null = unlimited
   usedCount: number;
+  expiresAt?: string | null; // optional ISO expiry timestamp (backward-compatible)
   description: string;
   updatedAt: string;
   updatedBy: string;
@@ -357,6 +358,12 @@ export interface PublicParticipantStatus {
   otpSent: boolean;
   otpExpiresAt: string | null;
   resendAvailableAt: string | null;
+  otpSendsUsed?: number;
+  otpSendsRemaining?: number;
+  otpMaxSends?: number;
+  otpRateLimitResetAt?: string | null;
+  otpAttemptsRemaining?: number | null;
+  otpMaxAttemptsReached?: boolean;
 }
 
 export interface PublicRegistrationSessionView {

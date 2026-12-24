@@ -1,17 +1,48 @@
 import { NextResponse } from 'next/server';
 import { innovationChallengeDb } from '@/lib/innovationChallengeDb';
-
 import { IC27_EVENT_META } from '@/lib/innovationChallengeConfig';
+import { checkRateLimit, getClientIp } from '@/lib/rateLimit';
 
 export const dynamic = 'force-dynamic';
 
+const publicHeaders = {
+  'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=60',
+  'X-Content-Type-Options': 'nosniff',
+};
+const noStoreHeaders = {
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
+
 /**
- * Public-safe status endpoint (registration open flag, rewards, published winners & configurable schedule phases).
- * Never exposes internal fee tiers, domain allowlists, private Google Meet links, or payment secrets.
+ * Public-safe minimized status endpoint.
+ * Returns ONLY fields actively consumed by the public landing & registration UI.
+ * Never exposes internal registration IDs, participant info, payment records,
+ * operational flags, fee tiers, domain allowlists, private Meet links, or secrets.
  */
-export async function GET() {
+export async function GET(request: Request) {
+  const ip = getClientIp(request);
+  const rl = checkRateLimit(`ic27_public_status:${ip}`, { maxRequests: 120, windowMs: 60 * 1000 });
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests. Please slow down.' },
+      { status: 429, headers: { ...noStoreHeaders, 'Retry-After': String(rl.retryAfter || 60) } }
+    );
+  }
+
   try {
     const settings = await innovationChallengeDb.getSettings();
+    const publicWinners = settings.resultsPublished
+      ? (settings.winners || []).map((w) => ({
+          rank: w.rank,
+          label: w.label,
+          registrationCode: w.registrationCode,
+          teamName: w.teamName,
+          themeName: w.themeName,
+          finalScore: w.finalScore,
+        }))
+      : [];
+
     return NextResponse.json(
       {
         registrationOpen: settings.registrationOpen,
@@ -21,13 +52,11 @@ export async function GET() {
         round2DurationLabel: settings.round2DurationLabel,
         round2DetailsLabel: settings.round2DetailsLabel,
         resultsPublished: settings.resultsPublished,
-        winners: settings.resultsPublished ? settings.winners : [],
-        participationCertificatesEnabled: settings.participationCertificatesEnabled,
+        winners: publicWinners,
         rewardsSummary: settings.rewardsSummary || IC27_EVENT_META.prizeHeadline,
-        standardFeeInr: IC27_EVENT_META.standardFeeInr,
         schedulePhases: settings.schedulePhases,
       },
-      { headers: { 'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=60' } }
+      { headers: publicHeaders }
     );
   } catch (err) {
     const e = err as { code?: string; message?: string };
@@ -35,7 +64,7 @@ export async function GET() {
     console.error('[IC27] GET /public-status failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to load challenge status.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStoreHeaders }
     );
   }
 }

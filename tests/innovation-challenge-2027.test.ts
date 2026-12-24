@@ -261,17 +261,18 @@ describe('48 Hours Innovation Challenge 2027 — Full Staging & Security Suite',
     assert.equal(build50Dup.duplicate, true);
     assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
 
-    // Clamping guard: oversized coupon discount never produces a negative payable amount
-    const clamped = calculateTeamFeeServerSide(
-      [
-        { email: 'x@ext.edu', emailVerified: true },
-        { email: 'y@ext.edu', emailVerified: true },
-      ],
-      { code: 'MEGA999', discountInr: 999 }
+    // Zero-value / negative-amount bypass guard: oversized coupon discount is strictly rejected for external teams
+    assert.throws(
+      () =>
+        calculateTeamFeeServerSide(
+          [
+            { email: 'x@ext.edu', emailVerified: true },
+            { email: 'y@ext.edu', emailVerified: true },
+          ],
+          { code: 'MEGA999', discountInr: 999 }
+        ),
+      /zero or below/i
     );
-    assert.equal(clamped.discountAmountInr, 200);
-    assert.equal(clamped.feeAmountInr, 0);
-    assert.equal(clamped.feeAmountPaise, 0);
 
     // Deactivated / limit-reached coupon rejected
     await innovationChallengeDb.upsertCoupon({

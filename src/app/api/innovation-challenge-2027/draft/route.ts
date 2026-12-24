@@ -8,6 +8,7 @@ import {
 } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
+const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function extractCookieToken(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('cookie') || '';
@@ -68,7 +69,7 @@ export async function POST(request: Request) {
         success: true,
         session: publicView,
       },
-      { headers: { 'Cache-Control': 'no-store' } }
+      { headers: noStore }
     );
 
     response.cookies.set(IC27_SESSION_COOKIE, sessionToken, {
@@ -91,7 +92,7 @@ export async function POST(request: Request) {
     if (err instanceof ServiceError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
+        { status: err.statusCode, headers: noStore }
       );
     }
     const e = err as { code?: string; message?: string };
@@ -99,7 +100,7 @@ export async function POST(request: Request) {
     console.error('[IC27] POST /draft failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to save registration details right now.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStore }
     );
   }
 }

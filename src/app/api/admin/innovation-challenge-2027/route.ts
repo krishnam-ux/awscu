@@ -17,11 +17,11 @@ import {
   ServiceError,
   updateAdminRegistrationStatus,
 } from '@/lib/innovationChallengeService';
-import { getApprovedInternalEmailDomains, getRazorpayServerConfig } from '@/lib/innovationChallengePricing';
+import { DEFAULT_EXTERNAL_TEAM_FEE_INR, getApprovedInternalEmailDomains, getRazorpayServerConfig } from '@/lib/innovationChallengePricing';
 import { getAwsS3Config } from '@/lib/awsS3Storage';
 import { getAwsSesStatus } from '@/lib/awsSesEmail';
 import { resolveCanonicalThemeId } from '@/lib/innovationChallengeConfig';
-import { getClientIp } from '@/lib/rateLimit';
+import { checkRateLimit, getClientIp } from '@/lib/rateLimit';
 import { sanitizePlainText } from '@/lib/collaborationSecurity';
 import type {
   JudgingRubricScores,
@@ -49,7 +49,10 @@ function parseOptionalRubric(input: unknown): JudgingRubricScores | null | undef
 
 export const dynamic = 'force-dynamic';
 
-const noStore = { 'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0' };
+const noStore = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+  'X-Content-Type-Options': 'nosniff',
+};
 
 function getAdminActor(request: Request): string {
   const token = extractAdminToken(request);
@@ -59,6 +62,14 @@ function getAdminActor(request: Request): string {
 export async function GET(request: Request) {
   if (!isAuthorizedAdmin(request)) {
     return unauthorizedAdminResponse();
+  }
+  const ip = getClientIp(request);
+  const rl = checkRateLimit(`ic27_admin_get:${ip}`, { maxRequests: 120, windowMs: 60 * 1000 });
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many admin requests. Please slow down.' },
+      { status: 429, headers: { ...noStore, 'Retry-After': String(rl.retryAfter || 60) } }
+    );
   }
 
   try {
@@ -288,8 +299,15 @@ export async function PATCH(request: Request) {
       }
       const existing = await innovationChallengeDb.getCouponByCode(code);
       const discountInr = Number(body.discountInr ?? existing?.discountInr ?? 50);
-      if (!Number.isFinite(discountInr) || discountInr < 0 || discountInr > 10000) {
-        return NextResponse.json({ error: 'Invalid discount amount.' }, { status: 400, headers: noStore });
+      const maxStandardFee = Math.max(
+        1,
+        Math.round(Number(process.env.IC27_EXTERNAL_TEAM_FEE_INR || DEFAULT_EXTERNAL_TEAM_FEE_INR))
+      );
+      if (!Number.isFinite(discountInr) || discountInr < 0 || discountInr >= maxStandardFee) {
+        return NextResponse.json(
+          { error: `Coupon discount must be between ₹0 and ₹${maxStandardFee - 1} so external teams cannot drop to ₹0.` },
+          { status: 400, headers: noStore }
+        );
       }
       const usageLimit =
         body.usageLimit === null || body.usageLimit === ''

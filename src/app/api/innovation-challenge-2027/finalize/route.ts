@@ -8,6 +8,7 @@ import {
 } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
+const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function extractCookieToken(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('cookie') || '';
@@ -55,17 +56,17 @@ export async function POST(request: Request) {
       ipAddress: ip,
     });
 
-    return NextResponse.json(result, { headers: { 'Cache-Control': 'no-store' } });
+    return NextResponse.json(result, { headers: noStore });
   } catch (err) {
     if (err instanceof ServiceError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
+        { status: err.statusCode, headers: noStore }
       );
     }
     return NextResponse.json(
       { error: 'Unable to complete registration right now.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStore }
     );
   }
 }

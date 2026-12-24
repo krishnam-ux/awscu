@@ -8,6 +8,7 @@ import {
 } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
+const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function extractCookieToken(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('cookie') || '';
@@ -18,7 +19,7 @@ function extractCookieToken(request: Request, name: string): string | null {
 
 export async function POST(request: Request) {
   if (!isSameOriginRequest(request)) {
-    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403, headers: noStore });
   }
 
   const ip = getClientIp(request);
@@ -30,7 +31,7 @@ export async function POST(request: Request) {
   if (!rl.allowed) {
     return NextResponse.json(
       { error: 'Too many verification attempts. Please wait before trying again.' },
-      { status: 429, headers: { 'Retry-After': String(rl.retryAfter || 60) } }
+      { status: 429, headers: { ...noStore, 'Retry-After': String(rl.retryAfter || 60) } }
     );
   }
 
@@ -38,12 +39,12 @@ export async function POST(request: Request) {
   try {
     body = (await request.json()) as { slot?: unknown; registrationId?: unknown; otp?: unknown };
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400, headers: noStore });
   }
 
   const slot = Number(body?.slot);
   if (![1, 2, 3].includes(slot)) {
-    return NextResponse.json({ error: 'Participant slot must be 1, 2, or 3.' }, { status: 400 });
+    return NextResponse.json({ error: 'Participant slot must be 1, 2, or 3.' }, { status: 400, headers: noStore });
   }
 
   const registrationId =
@@ -67,18 +68,18 @@ export async function POST(request: Request) {
         verified: true,
         session: result.publicView,
       },
-      { headers: { 'Cache-Control': 'no-store' } }
+      { headers: noStore }
     );
   } catch (err) {
     if (err instanceof ServiceError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
+        { status: err.statusCode, headers: noStore }
       );
     }
     return NextResponse.json(
       { error: 'Unable to verify code right now.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStore }
     );
   }
 }

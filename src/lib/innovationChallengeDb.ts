@@ -2571,6 +2571,66 @@ export const innovationChallengeDb = {
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   },
 
+  async countOtpsSentForEmailSince(
+    email: string,
+    sinceIso: string
+  ): Promise<{ count: number; oldestCreatedAt: string | null }> {
+    const normalized = (email || '').trim().toLowerCase();
+    const sinceMs = new Date(sinceIso).getTime();
+    if (!normalized) return { count: 0, oldestCreatedAt: null };
+
+    if (memoryModeEnabled) {
+      const matches = memoryStore.otps
+        .filter((o) => o.email.toLowerCase() === normalized && new Date(o.createdAt).getTime() >= sinceMs)
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      return { count: matches.length, oldestCreatedAt: matches[0]?.createdAt || null };
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT COUNT(*)::int AS cnt, MIN(created_at) AS oldest
+        FROM ic27_email_otps
+        WHERE LOWER(email) = ${normalized}
+          AND created_at >= ${sinceIso}
+      `;
+      const row = rows[0] || {};
+      const oldestVal = row.oldest ? new Date(row.oldest as string | Date).toISOString() : null;
+      return { count: Number(row.cnt || 0), oldestCreatedAt: oldestVal };
+    }
+    const list = await readJsonFile<EmailOtpRecord[]>(FILES.otps, []);
+    const matches = list
+      .filter((o) => o.email.toLowerCase() === normalized && new Date(o.createdAt).getTime() >= sinceMs)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    return { count: matches.length, oldestCreatedAt: matches[0]?.createdAt || null };
+  },
+
+  async getLatestOtpForEmail(email: string): Promise<EmailOtpRecord | null> {
+    const normalized = (email || '').trim().toLowerCase();
+    if (!normalized) return null;
+
+    if (memoryModeEnabled) {
+      const matches = memoryStore.otps
+        .filter((o) => o.email.toLowerCase() === normalized)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      return matches[0] ? clone(matches[0]) : null;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        SELECT * FROM ic27_email_otps
+        WHERE LOWER(email) = ${normalized}
+        ORDER BY created_at DESC
+        LIMIT 1
+      `;
+      return rows.length > 0 ? mapOtpRow(rows[0]) : null;
+    }
+    const list = await readJsonFile<EmailOtpRecord[]>(FILES.otps, []);
+    const matches = list
+      .filter((o) => o.email.toLowerCase() === normalized)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return matches[0] || null;
+  },
+
   async savePaymentTransaction(txRecord: PaymentTransactionRecord): Promise<PaymentTransactionRecord> {
     if (memoryModeEnabled) {
       const idx = memoryStore.payments.findIndex((p) => p.id === txRecord.id);

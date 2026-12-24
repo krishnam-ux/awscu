@@ -8,6 +8,7 @@ import {
 } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
+const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function extractCookieToken(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('cookie') || '';
@@ -18,7 +19,7 @@ function extractCookieToken(request: Request, name: string): string | null {
 
 export async function POST(request: Request) {
   if (!isSameOriginRequest(request)) {
-    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403, headers: noStore });
   }
 
   const ip = getClientIp(request);
@@ -30,7 +31,7 @@ export async function POST(request: Request) {
   if (!rl.allowed) {
     return NextResponse.json(
       { error: 'Too many OTP requests. Please wait before trying again.' },
-      { status: 429, headers: { 'Retry-After': String(rl.retryAfter || 60) } }
+      { status: 429, headers: { ...noStore, 'Retry-After': String(rl.retryAfter || 60) } }
     );
   }
 
@@ -38,12 +39,12 @@ export async function POST(request: Request) {
   try {
     body = (await request.json()) as { slot?: unknown; registrationId?: unknown };
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400, headers: noStore });
   }
 
   const slot = Number(body?.slot);
   if (![1, 2, 3].includes(slot)) {
-    return NextResponse.json({ error: 'Participant slot must be 1, 2, or 3.' }, { status: 400 });
+    return NextResponse.json({ error: 'Participant slot must be 1, 2, or 3.' }, { status: 400, headers: noStore });
   }
 
   const registrationId =
@@ -66,21 +67,34 @@ export async function POST(request: Request) {
         success: true,
         expiresAt: result.expiresAt,
         resendAvailableAt: result.resendAvailableAt,
+        sendsUsed: result.sendsUsed,
+        sendsRemaining: result.sendsRemaining,
+        maxSends: result.maxSends,
+        rateLimitResetAt: result.rateLimitResetAt,
         deliveryStatus: result.deliveryStatus === 'FAILED' ? 'FAILED' : 'SENT',
         session: result.publicView,
       },
-      { headers: { 'Cache-Control': 'no-store' } }
+      { headers: noStore }
     );
   } catch (err) {
     if (err instanceof ServiceError) {
+      const retryAfterSec =
+        typeof err.payload?.retryAfterSeconds === 'number'
+          ? String(err.payload.retryAfterSeconds)
+          : err.statusCode === 429
+            ? '60'
+            : undefined;
       return NextResponse.json(
-        { error: err.message, code: err.code },
-        { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
+        { error: err.message, code: err.code, ...(err.payload || {}) },
+        {
+          status: err.statusCode,
+          headers: retryAfterSec ? { ...noStore, 'Retry-After': retryAfterSec } : noStore,
+        }
       );
     }
     return NextResponse.json(
       { error: 'Unable to send verification code right now.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStore }
     );
   }
 }

@@ -62,6 +62,10 @@ export const IC27_SESSION_COOKIE = 'ic27_reg_session';
 export const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const OTP_MAX_ATTEMPTS = 5;
+export const OTP_MAX_SENDS_PER_WINDOW = 3; // max 3 sends per email per 15 minutes
+export const OTP_SEND_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+const otpSendInFlight = new Map<string, Promise<unknown>>();
 
 export class ServiceError extends Error {
   statusCode: number;
@@ -244,12 +248,32 @@ export async function validateAndApplyCoupon(params: {
   if (!coupon || !coupon.active) {
     throw new ServiceError('Invalid or inactive coupon code.', 400, 'INVALID_COUPON');
   }
+  if (coupon.expiresAt) {
+    const expiryMs = new Date(coupon.expiresAt).getTime();
+    if (Number.isFinite(expiryMs) && Date.now() > expiryMs) {
+      throw new ServiceError('This coupon has expired.', 400, 'COUPON_EXPIRED');
+    }
+  }
   if (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit) {
     throw new ServiceError('This coupon has reached its maximum usage limit.', 409, 'COUPON_LIMIT_REACHED');
   }
+  if (!Number.isFinite(coupon.discountInr) || coupon.discountInr < 0 || coupon.discountInr >= standardFee) {
+    throw new ServiceError(
+      'This coupon configuration is invalid and cannot be applied.',
+      400,
+      'INVALID_COUPON_DISCOUNT'
+    );
+  }
 
-  const discountAmountInr = Math.min(Math.max(0, Math.round(coupon.discountInr)), standardFee);
-  const finalAmountInr = Math.max(0, standardFee - discountAmountInr);
+  const discountAmountInr = Math.round(coupon.discountInr);
+  const finalAmountInr = standardFee - discountAmountInr;
+  if (finalAmountInr < 1) {
+    throw new ServiceError(
+      'Coupon discount cannot reduce payable team fee below INR 1.',
+      400,
+      'INVALID_PAYMENT_AMOUNT'
+    );
+  }
 
   reg.couponCode = coupon.code;
   reg.originalAmountInr = standardFee;
@@ -398,36 +422,72 @@ export async function toPublicSessionView(
     }
   }
 
-  const participants = reg.participants
-    .slice()
-    .sort((a, b) => a.slot - b.slot)
-    .map((p) => {
-      const latest = latestBySlot.get(p.slot);
-      const otpActive = Boolean(
-        latest &&
-          latest.email.toLowerCase() === p.email.toLowerCase() &&
-          !latest.invalidatedAt &&
-          !latest.consumedAt
-      );
-      return {
-        slot: p.slot,
-        role: p.role,
-        fullName: p.fullName,
-        email: p.email,
-        college: p.college,
-        course: p.course,
-        academicYear: p.academicYear,
-        mobile: p.mobile,
-        emailVerified: p.emailVerified,
-        emailVerifiedAt: p.emailVerifiedAt,
-        otpSent: Boolean(p.otpLastSentAt),
-        otpExpiresAt: otpActive && latest ? latest.expiresAt : null,
-        resendAvailableAt:
-          latest && latest.email.toLowerCase() === p.email.toLowerCase()
-            ? latest.resendAvailableAt
-            : null,
-      };
-    });
+  const sinceIso = new Date(Date.now() - OTP_SEND_WINDOW_MS).toISOString();
+  const sortedRaw = reg.participants.slice().sort((a, b) => a.slot - b.slot);
+
+  const emailStatsList = await Promise.all(
+    sortedRaw.map(async (p) => {
+      if (p.emailVerified) {
+        return { count: 0, oldestCreatedAt: null, latestForEmail: null as EmailOtpRecord | null };
+      }
+      const [stats, latestForEmail] = await Promise.all([
+        innovationChallengeDb.countOtpsSentForEmailSince(p.email, sinceIso),
+        innovationChallengeDb.getLatestOtpForEmail(p.email),
+      ]);
+      return { ...stats, latestForEmail };
+    })
+  );
+
+  const participants = sortedRaw.map((p, idx) => {
+    const latest = latestBySlot.get(p.slot);
+    const stats = emailStatsList[idx];
+    const latestSameEmail =
+      latest && latest.email.toLowerCase() === p.email.toLowerCase() ? latest : null;
+    const otpActive = Boolean(
+      latestSameEmail && !latestSameEmail.invalidatedAt && !latestSameEmail.consumedAt
+    );
+    const effectiveCooldownSource =
+      stats.latestForEmail &&
+      (!latestSameEmail ||
+        new Date(stats.latestForEmail.resendAvailableAt).getTime() >
+          new Date(latestSameEmail.resendAvailableAt).getTime())
+        ? stats.latestForEmail
+        : latestSameEmail;
+    const sendsUsed = Math.min(stats.count, OTP_MAX_SENDS_PER_WINDOW);
+    const sendsRemaining = Math.max(0, OTP_MAX_SENDS_PER_WINDOW - stats.count);
+    const rateLimitResetAt =
+      stats.count >= OTP_MAX_SENDS_PER_WINDOW && stats.oldestCreatedAt
+        ? new Date(new Date(stats.oldestCreatedAt).getTime() + OTP_SEND_WINDOW_MS).toISOString()
+        : null;
+    const attemptsRemaining = otpActive && latestSameEmail
+      ? Math.max(0, latestSameEmail.maxAttempts - latestSameEmail.attempts)
+      : null;
+    const maxAttemptsReached = Boolean(
+      latestSameEmail && latestSameEmail.attempts >= latestSameEmail.maxAttempts
+    );
+
+    return {
+      slot: p.slot,
+      role: p.role,
+      fullName: p.fullName,
+      email: p.email,
+      college: p.college,
+      course: p.course,
+      academicYear: p.academicYear,
+      mobile: p.mobile,
+      emailVerified: p.emailVerified,
+      emailVerifiedAt: p.emailVerifiedAt,
+      otpSent: Boolean(p.otpLastSentAt) || Boolean(latestSameEmail),
+      otpExpiresAt: otpActive && latestSameEmail ? latestSameEmail.expiresAt : null,
+      resendAvailableAt: effectiveCooldownSource ? effectiveCooldownSource.resendAvailableAt : null,
+      otpSendsUsed: sendsUsed,
+      otpSendsRemaining: sendsRemaining,
+      otpMaxSends: OTP_MAX_SENDS_PER_WINDOW,
+      otpRateLimitResetAt: rateLimitResetAt,
+      otpAttemptsRemaining: attemptsRemaining,
+      otpMaxAttemptsReached: maxAttemptsReached,
+    };
+  });
 
   const theme = getThemeById(reg.themeId);
   const teamSize: TeamSize = reg.teamSize === 2 ? 2 : reg.teamSize === 3 ? 3 : participants.length === 2 ? 2 : 3;
@@ -843,6 +903,10 @@ export async function issueOtpForParticipant(params: {
   expiresAt: string;
   resendAvailableAt: string;
   deliveryStatus: string;
+  sendsUsed: number;
+  sendsRemaining: number;
+  maxSends: number;
+  rateLimitResetAt: string | null;
 }> {
   const reg = await getAuthorizedSession(params.registrationId, params.sessionToken);
 
@@ -863,100 +927,172 @@ export async function issueOtpForParticipant(params: {
     throw new ServiceError('This email address is already verified.', 409, 'ALREADY_VERIFIED');
   }
 
-  const dupEmail = await innovationChallengeDb.findActiveDuplicateEmails([participant.email], reg.id);
-  if (dupEmail.length > 0) {
+  // Prevent duplicate OTP dispatch from concurrent requests for the same email
+  const emailKey = participant.email.trim().toLowerCase();
+  if (otpSendInFlight.has(emailKey)) {
     throw new ServiceError(
-      'This email address is already registered with another active team.',
-      409,
-      'DUPLICATE_EMAIL_REGISTERED'
-    );
-  }
-
-  const latest = await innovationChallengeDb.getLatestOtpForSlot(reg.id, params.slot);
-  const nowMs = Date.now();
-  if (
-    latest &&
-    latest.email.toLowerCase() === participant.email.toLowerCase() &&
-    nowMs < new Date(latest.resendAvailableAt).getTime()
-  ) {
-    const waitSec = Math.ceil((new Date(latest.resendAvailableAt).getTime() - nowMs) / 1000);
-    throw new ServiceError(
-      `Please wait ${waitSec} seconds before requesting a new verification code.`,
+      'A verification code is already being sent to this email. Please wait a moment.',
       429,
-      'RESEND_COOLDOWN'
+      'OTP_SEND_IN_PROGRESS'
     );
   }
 
-  await innovationChallengeDb.invalidateOpenOtpsForSlot(reg.id, params.slot);
+  const task = (async () => {
+    const dupEmail = await innovationChallengeDb.findActiveDuplicateEmails([participant.email], reg.id);
+    if (dupEmail.length > 0) {
+      throw new ServiceError(
+        'This email address is already registered with another active team.',
+        409,
+        'DUPLICATE_EMAIL_REGISTERED'
+      );
+    }
 
-  const otpCode = generateNumericOtp();
-  if (params.__onGeneratedOtpForTest && process.env.NODE_ENV !== 'production') {
-    params.__onGeneratedOtpForTest(otpCode);
+    const nowMs = Date.now();
+    const windowStartIso = new Date(nowMs - OTP_SEND_WINDOW_MS).toISOString();
+
+    // Persistent cross-instance per-email 15-minute window check (max 3 sends per 15 min)
+    const [sendStats, latestForEmail, latestForSlot] = await Promise.all([
+      innovationChallengeDb.countOtpsSentForEmailSince(emailKey, windowStartIso),
+      innovationChallengeDb.getLatestOtpForEmail(emailKey),
+      innovationChallengeDb.getLatestOtpForSlot(reg.id, params.slot),
+    ]);
+
+    if (sendStats.count >= OTP_MAX_SENDS_PER_WINDOW) {
+      const resetMs = sendStats.oldestCreatedAt
+        ? new Date(sendStats.oldestCreatedAt).getTime() + OTP_SEND_WINDOW_MS
+        : nowMs + OTP_SEND_WINDOW_MS;
+      const waitMin = Math.max(1, Math.ceil((resetMs - nowMs) / 60_000));
+      const resetIso = new Date(resetMs).toISOString();
+      throw new ServiceError(
+        `Maximum ${OTP_MAX_SENDS_PER_WINDOW} OTP requests reached for this email in 15 minutes. Please try again in about ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
+        429,
+        'OTP_RATE_LIMIT',
+        { rateLimitResetAt: resetIso, sendsUsed: sendStats.count, sendsRemaining: 0, maxSends: OTP_MAX_SENDS_PER_WINDOW }
+      );
+    }
+
+    // Enforce persistent 60-second resend cooldown per email (works across refreshes & browsers)
+    const cooldownCandidate = [latestForEmail, latestForSlot]
+      .filter((x): x is EmailOtpRecord => Boolean(x && x.email.toLowerCase() === emailKey))
+      .sort((a, b) => new Date(b.resendAvailableAt).getTime() - new Date(a.resendAvailableAt).getTime())[0];
+
+    if (cooldownCandidate && nowMs < new Date(cooldownCandidate.resendAvailableAt).getTime()) {
+      const waitSec = Math.ceil((new Date(cooldownCandidate.resendAvailableAt).getTime() - nowMs) / 1000);
+      throw new ServiceError(
+        `Please wait ${waitSec} second${waitSec === 1 ? '' : 's'} before requesting a new verification code.`,
+        429,
+        'RESEND_COOLDOWN',
+        {
+          resendAvailableAt: cooldownCandidate.resendAvailableAt,
+          retryAfterSeconds: waitSec,
+          sendsUsed: sendStats.count,
+          sendsRemaining: Math.max(0, OTP_MAX_SENDS_PER_WINDOW - sendStats.count),
+          maxSends: OTP_MAX_SENDS_PER_WINDOW,
+        }
+      );
+    }
+
+    // Invalidate all prior open OTPs for this slot immediately
+    await innovationChallengeDb.invalidateOpenOtpsForSlot(reg.id, params.slot);
+
+    const otpCode = generateNumericOtp();
+    if (params.__onGeneratedOtpForTest && process.env.NODE_ENV !== 'production') {
+      params.__onGeneratedOtpForTest(otpCode);
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtpCode(otpCode, salt, reg.id, params.slot, participant.email);
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
+    const resendAvailableAt = new Date(nowMs + OTP_RESEND_COOLDOWN_MS).toISOString();
+
+    // Persist OTP record BEFORE email dispatch so concurrent serverless instances
+    // immediately observe the send count & 60s cooldown window.
+    const otpRecord: EmailOtpRecord = {
+      id: makeId('ic27_otp'),
+      registrationId: reg.id,
+      participantSlot: params.slot,
+      email: participant.email,
+      otpHash,
+      otpSalt: salt,
+      expiresAt,
+      resendAvailableAt,
+      attempts: 0,
+      maxAttempts: OTP_MAX_ATTEMPTS,
+      consumedAt: null,
+      invalidatedAt: null,
+      deliveryStatus: 'NOT_SENT',
+      providerMessageId: null,
+      createdAt,
+    };
+    await innovationChallengeDb.saveOtp(otpRecord);
+
+    const dispatch = await sendParticipantOtpEmail({
+      recipientEmail: participant.email,
+      recipientName: participant.fullName,
+      teamName: reg.teamName,
+      otpCode,
+      expiresMinutes: 5,
+    });
+
+    otpRecord.deliveryStatus = dispatch.deliveryStatus;
+    otpRecord.providerMessageId = dispatch.messageId;
+    if (dispatch.deliveryStatus === 'FAILED') {
+      otpRecord.invalidatedAt = new Date().toISOString();
+    }
+    await innovationChallengeDb.saveOtp(otpRecord);
+
+    participant.otpLastSentAt = createdAt;
+    participant.updatedAt = createdAt;
+    reg.updatedAt = createdAt;
+    await innovationChallengeDb.createOrUpdateDraft(reg);
+
+    await logAudit({
+      registrationId: reg.id,
+      action: 'OTP_SENT',
+      actor: participant.email,
+      actorType: 'SYSTEM',
+      details: `Verification OTP issued for participant slot ${params.slot} (${dispatch.deliveryStatus}, send ${sendStats.count + 1}/${OTP_MAX_SENDS_PER_WINDOW})`,
+      metadata: { slot: params.slot, deliveryStatus: dispatch.deliveryStatus, expiresAt, sendCountInWindow: sendStats.count + 1 },
+      ipAddress: params.ipAddress,
+    });
+
+    if (dispatch.deliveryStatus === 'FAILED') {
+      throw new ServiceError(
+        'Unable to deliver the verification email right now. Please verify the email address and retry.',
+        502,
+        'EMAIL_DELIVERY_FAILED'
+      );
+    }
+
+    const sendsUsed = Math.min(OTP_MAX_SENDS_PER_WINDOW, sendStats.count + 1);
+    const sendsRemaining = Math.max(0, OTP_MAX_SENDS_PER_WINDOW - sendsUsed);
+    const rateLimitResetAt =
+      sendsUsed >= OTP_MAX_SENDS_PER_WINDOW
+        ? new Date(
+            (sendStats.oldestCreatedAt ? new Date(sendStats.oldestCreatedAt).getTime() : nowMs) +
+              OTP_SEND_WINDOW_MS
+          ).toISOString()
+        : null;
+
+    return {
+      publicView: await toPublicSessionView(reg),
+      expiresAt,
+      resendAvailableAt,
+      deliveryStatus: dispatch.deliveryStatus,
+      sendsUsed,
+      sendsRemaining,
+      maxSends: OTP_MAX_SENDS_PER_WINDOW,
+      rateLimitResetAt,
+    };
+  })();
+
+  otpSendInFlight.set(emailKey, task);
+  try {
+    return await task;
+  } finally {
+    otpSendInFlight.delete(emailKey);
   }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  const otpHash = hashOtpCode(otpCode, salt, reg.id, params.slot, participant.email);
-  const createdAt = new Date(nowMs).toISOString();
-  const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
-  const resendAvailableAt = new Date(nowMs + OTP_RESEND_COOLDOWN_MS).toISOString();
-
-  const dispatch = await sendParticipantOtpEmail({
-    recipientEmail: participant.email,
-    recipientName: participant.fullName,
-    teamName: reg.teamName,
-    otpCode,
-    expiresMinutes: 5,
-  });
-
-  const otpRecord: EmailOtpRecord = {
-    id: makeId('ic27_otp'),
-    registrationId: reg.id,
-    participantSlot: params.slot,
-    email: participant.email,
-    otpHash,
-    otpSalt: salt,
-    expiresAt,
-    resendAvailableAt,
-    attempts: 0,
-    maxAttempts: OTP_MAX_ATTEMPTS,
-    consumedAt: null,
-    invalidatedAt: null,
-    deliveryStatus: dispatch.deliveryStatus,
-    providerMessageId: dispatch.messageId,
-    createdAt,
-  };
-
-  await innovationChallengeDb.saveOtp(otpRecord);
-
-  participant.otpLastSentAt = createdAt;
-  participant.updatedAt = createdAt;
-  reg.updatedAt = createdAt;
-  await innovationChallengeDb.createOrUpdateDraft(reg);
-
-  await logAudit({
-    registrationId: reg.id,
-    action: 'OTP_SENT',
-    actor: participant.email,
-    actorType: 'SYSTEM',
-    details: `Verification OTP issued for participant slot ${params.slot} (${dispatch.deliveryStatus})`,
-    metadata: { slot: params.slot, deliveryStatus: dispatch.deliveryStatus, expiresAt },
-    ipAddress: params.ipAddress,
-  });
-
-  if (dispatch.deliveryStatus === 'FAILED') {
-    throw new ServiceError(
-      'Unable to deliver the verification email right now. Please verify the email address and retry.',
-      502,
-      'EMAIL_DELIVERY_FAILED'
-    );
-  }
-
-  return {
-    publicView: await toPublicSessionView(reg),
-    expiresAt,
-    resendAvailableAt,
-    deliveryStatus: dispatch.deliveryStatus,
-  };
 }
 
 export async function verifyParticipantOtp(params: {
@@ -1229,14 +1365,28 @@ async function finalizeRegistrationInternal(params: {
     if (!foundCoupon || !foundCoupon.active) {
       throw new ServiceError('Applied coupon is no longer active.', 400, 'INVALID_COUPON');
     }
+    if (foundCoupon.expiresAt) {
+      const expiryMs = new Date(foundCoupon.expiresAt).getTime();
+      if (Number.isFinite(expiryMs) && Date.now() > expiryMs) {
+        throw new ServiceError('Applied coupon has expired.', 400, 'COUPON_EXPIRED');
+      }
+    }
     if (foundCoupon.usageLimit !== null && foundCoupon.usedCount >= foundCoupon.usageLimit) {
       throw new ServiceError('Applied coupon has reached its usage limit.', 409, 'COUPON_LIMIT_REACHED');
     }
     validatedCoupon = foundCoupon;
   } else if (candidateCouponCode && reg.status === 'PAYMENT_PENDING' && reg.couponCode === candidateCouponCode) {
+    const lockedDiscount = Number(reg.discountAmountInr);
+    const lockedOriginal = Math.max(
+      1,
+      Math.round(Number(process.env.IC27_EXTERNAL_TEAM_FEE_INR || DEFAULT_EXTERNAL_TEAM_FEE_INR))
+    );
+    if (!Number.isFinite(lockedDiscount) || lockedDiscount < 0 || lockedDiscount >= lockedOriginal) {
+      throw new ServiceError('Invalid locked coupon discount.', 400, 'INVALID_PAYMENT_AMOUNT');
+    }
     validatedCoupon = {
       code: candidateCouponCode,
-      discountInr: reg.discountAmountInr,
+      discountInr: Math.round(lockedDiscount),
       active: true,
       usageLimit: null,
       usedCount: 0,
@@ -1247,10 +1397,19 @@ async function finalizeRegistrationInternal(params: {
   }
 
   // Authoritative server-side fee calculation ONLY from OTP-verified emails + server coupon
-  const feeResult = calculateTeamFeeServerSide(
-    reg.participants,
-    validatedCoupon ? { code: validatedCoupon.code, discountInr: validatedCoupon.discountInr } : null
-  );
+  let feeResult;
+  try {
+    feeResult = calculateTeamFeeServerSide(
+      reg.participants,
+      validatedCoupon ? { code: validatedCoupon.code, discountInr: validatedCoupon.discountInr } : null
+    );
+  } catch (err) {
+    throw new ServiceError(
+      err instanceof Error ? err.message : 'Invalid payment amount calculation.',
+      400,
+      'INVALID_PAYMENT_AMOUNT'
+    );
+  }
   const now = new Date().toISOString();
 
   if (!reg.registrationCode) {
@@ -1420,7 +1579,7 @@ async function finalizeRegistrationInternal(params: {
     },
   });
 
-  if (order.amount !== reg.feeAmountPaise || order.currency !== 'INR') {
+  if (order.amount < 100 || order.amount !== reg.feeAmountPaise || order.currency !== 'INR') {
     throw new ServiceError('Payment gateway returned mismatched order amount.', 502, 'AMOUNT_MISMATCH');
   }
 
@@ -1643,6 +1802,18 @@ export async function verifyAndConfirmIc27Payment(
 ): Promise<{ state: 'CONFIRMED'; confirmation: PublicConfirmationView; duplicate?: boolean }> {
   const reg = await getAuthorizedSession(params.registrationId, params.sessionToken);
 
+  if (
+    !params.orderId ||
+    !params.paymentId ||
+    !params.signature ||
+    params.orderId.length > 128 ||
+    params.paymentId.length > 128 ||
+    params.signature.length > 256 ||
+    !/^[a-fA-F0-9]+$/.test(params.signature)
+  ) {
+    throw new ServiceError('Invalid payment verification field format.', 400, 'INVALID_PAYMENT_FIELDS');
+  }
+
   const txRecord = await innovationChallengeDb.findPaymentByOrderId(params.orderId);
   if (!txRecord || txRecord.registrationId !== reg.id) {
     await logAudit({
@@ -1656,7 +1827,12 @@ export async function verifyAndConfirmIc27Payment(
     throw new ServiceError('Payment order does not match this registration.', 400, 'ORDER_MISMATCH');
   }
 
-  if (txRecord.amountPaise !== reg.feeAmountPaise || txRecord.currency !== 'INR') {
+  if (
+    txRecord.amountPaise < 100 ||
+    reg.feeAmountPaise < 100 ||
+    txRecord.amountPaise !== reg.feeAmountPaise ||
+    txRecord.currency !== 'INR'
+  ) {
     throw new ServiceError('Payment amount mismatch detected.', 400, 'AMOUNT_MISMATCH');
   }
 
@@ -1839,14 +2015,20 @@ export async function processRazorpayWebhook(
   // Handle success events
   if (eventType === 'payment.captured' || eventType === 'order.paid') {
     // Strict server-side amount & currency verification before atomic capture
-    if (amountPaise !== reg.feeAmountPaise || currency !== 'INR') {
+    if (
+      !Number.isFinite(amountPaise) ||
+      amountPaise < 100 ||
+      amountPaise !== txRecord.amountPaise ||
+      amountPaise !== reg.feeAmountPaise ||
+      currency !== 'INR'
+    ) {
       await logAudit({
         registrationId: reg.id,
         action: 'WEBHOOK_AMOUNT_MISMATCH',
         actor: 'RAZORPAY',
         actorType: 'WEBHOOK',
         details: `Rejected capture: expected ${reg.feeAmountPaise} INR, received ${amountPaise} ${currency}`,
-        metadata: { orderId, paymentId, expected: reg.feeAmountPaise, received: amountPaise },
+        metadata: { orderId, paymentId, expected: reg.feeAmountPaise, txExpected: txRecord.amountPaise, received: amountPaise },
         ipAddress: params.ipAddress,
       });
       throw new ServiceError('Webhook payment amount mismatch.', 400, 'AMOUNT_MISMATCH');

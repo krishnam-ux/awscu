@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import Ic27Navbar from './Ic27Navbar';
 import {
@@ -1096,6 +1096,17 @@ export default function Ic27RegistrationClient() {
   });
   const finalizeLockRef = useRef(false);
   const checkoutOpenRef = useRef(false);
+  const autoSentKeysRef = useRef<Set<string>>(new Set());
+  const otpInFlightSlotsRef = useRef<Set<number>>(new Set());
+  const [step3EmailConfirmed, setStep3EmailConfirmed] = useState<Record<number, boolean>>({});
+  const emailDebounceTimersRef = useRef<Record<number, number>>({});
+
+  useEffect(() => {
+    const timers = emailDebounceTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((t) => window.clearTimeout(t));
+    };
+  }, []);
 
   useEffect(() => {
     if (step === 5 && !confirmation) {
@@ -1106,6 +1117,35 @@ export default function Ic27RegistrationClient() {
   useEffect(() => {
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
+  }, []);
+
+  const hydrateFromSession = useCallback((s: PublicRegistrationSessionView) => {
+    const resolvedSize: TeamSize = s.teamSize === 2 ? 2 : s.participants.length === 2 ? 2 : 3;
+    const canonical = resolveCanonicalThemeId(s.themeId) || IC27_CHALLENGE_THEMES[0].id;
+    setSession(s);
+    setTeamName(s.teamName);
+    setTeamSize(resolvedSize);
+    setThemeId(canonical);
+    setProjectTitle(s.projectTitle || '');
+    setProjectDescription(s.projectDescription || '');
+    if (s.awsIntegrationAcknowledged) setAwsAck(true);
+    setParticipants((prev) =>
+      EMPTY_PARTICIPANTS.map((empty) => {
+        const match = s.participants.find((p) => p.slot === empty.slot);
+        if (match) {
+          return {
+            slot: match.slot,
+            fullName: match.fullName,
+            email: match.email,
+            college: match.college,
+            course: match.course,
+            academicYear: match.academicYear,
+            mobile: match.mobile,
+          };
+        }
+        return prev.find((p) => p.slot === empty.slot) || empty;
+      })
+    );
   }, []);
 
   useEffect(() => {
@@ -1201,36 +1241,7 @@ export default function Ic27RegistrationClient() {
       active = false;
       window.clearTimeout(unblockTimer);
     };
-  }, []);
-
-  function hydrateFromSession(s: PublicRegistrationSessionView) {
-    const resolvedSize: TeamSize = s.teamSize === 2 ? 2 : s.participants.length === 2 ? 2 : 3;
-    const canonical = resolveCanonicalThemeId(s.themeId) || IC27_CHALLENGE_THEMES[0].id;
-    setSession(s);
-    setTeamName(s.teamName);
-    setTeamSize(resolvedSize);
-    setThemeId(canonical);
-    setProjectTitle(s.projectTitle || '');
-    setProjectDescription(s.projectDescription || '');
-    if (s.awsIntegrationAcknowledged) setAwsAck(true);
-    setParticipants((prev) =>
-      EMPTY_PARTICIPANTS.map((empty) => {
-        const match = s.participants.find((p) => p.slot === empty.slot);
-        if (match) {
-          return {
-            slot: match.slot,
-            fullName: match.fullName,
-            email: match.email,
-            college: match.college,
-            course: match.course,
-            academicYear: match.academicYear,
-            mobile: match.mobile,
-          };
-        }
-        return prev.find((p) => p.slot === empty.slot) || empty;
-      })
-    );
-  }
+  }, [hydrateFromSession]);
 
   function updateParticipant(slot: 1 | 2 | 3, field: keyof ParticipantFormState, value: string) {
     setParticipants((prev) => prev.map((p) => (p.slot === slot ? { ...p, [field]: value } : p)));
@@ -1323,33 +1334,117 @@ export default function Ic27RegistrationClient() {
     }
   }
 
-  async function handleSendOtp(slot: 1 | 2 | 3) {
-    if (!session) return;
-    setOtpBusy((b) => ({ ...b, [slot]: true }));
-    setOtpFeedback((f) => ({ ...f, [slot]: null }));
-    setErrorMsg(null);
-    try {
-      const res = await fetch('/api/innovation-challenge-2027/otp/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registrationId: session.registrationId, slot }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setOtpFeedback((f) => ({ ...f, [slot]: { type: 'err', text: data.error || 'Failed to send code.' } }));
-        return;
+  const handleSendOtp = useCallback(
+    async (slot: 1 | 2 | 3, opts?: { auto?: boolean; targetSession?: PublicRegistrationSessionView }) => {
+      const activeSession = opts?.targetSession || session;
+      if (!activeSession) return;
+      if (otpInFlightSlotsRef.current.has(slot)) return;
+      otpInFlightSlotsRef.current.add(slot);
+
+      const p = activeSession.participants.find((item) => item.slot === slot);
+      const emailKey = p ? `${activeSession.registrationId}:${slot}:${p.email.trim().toLowerCase()}` : '';
+      if (emailKey) {
+        autoSentKeysRef.current.add(emailKey);
+        try {
+          window.sessionStorage.setItem(`ic27_otp_sent_${emailKey}`, '1');
+        } catch {
+          // Ignore storage unavailability (server enforces rate limit authoritatively)
+        }
       }
-      if (data.session) hydrateFromSession(data.session);
+
+      setOtpBusy((b) => ({ ...b, [slot]: true }));
       setOtpFeedback((f) => ({
         ...f,
-        [slot]: { type: 'ok', text: '6-digit verification code sent. Expires in 5 minutes.' },
+        [slot]: opts?.auto
+          ? { type: 'ok', text: `Sending verification code automatically to ${p?.email || 'your email'}...` }
+          : null,
       }));
-    } catch {
-      setOtpFeedback((f) => ({ ...f, [slot]: { type: 'err', text: 'Network error sending code.' } }));
-    } finally {
-      setOtpBusy((b) => ({ ...b, [slot]: false }));
+      if (!opts?.auto) setErrorMsg(null);
+      try {
+        const res = await fetch('/api/innovation-challenge-2027/otp/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ registrationId: activeSession.registrationId, slot }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setOtpFeedback((f) => ({
+            ...f,
+            [slot]: { type: 'err', text: data.error || 'Failed to send code.' },
+          }));
+          if (data.session) hydrateFromSession(data.session);
+          return;
+        }
+        if (data.session) hydrateFromSession(data.session);
+        const remaining = typeof data.sendsRemaining === 'number' ? data.sendsRemaining : undefined;
+        const maxSends = typeof data.maxSends === 'number' ? data.maxSends : 3;
+        setOtpFeedback((f) => ({
+          ...f,
+          [slot]: {
+            type: 'ok',
+            text: `6-digit verification code sent${p?.email ? ` to ${p.email}` : ''}. Valid for 5 minutes.${
+              remaining !== undefined ? ` (${remaining} of ${maxSends} resend${remaining === 1 ? '' : 's'} left in 15 min)` : ''
+            }`,
+          },
+        }));
+      } catch {
+        // Allow retry on transient network error
+        if (emailKey) {
+          autoSentKeysRef.current.delete(emailKey);
+          try {
+            window.sessionStorage.removeItem(`ic27_otp_sent_${emailKey}`);
+          } catch {
+            // Ignore
+          }
+        }
+        setOtpFeedback((f) => ({ ...f, [slot]: { type: 'err', text: 'Network error sending code. Please use Retry below.' } }));
+      } finally {
+        otpInFlightSlotsRef.current.delete(slot);
+        setOtpBusy((b) => ({ ...b, [slot]: false }));
+      }
+    },
+    [session, hydrateFromSession]
+  );
+
+  // Automatically send the first OTP when entering Step 04 for each unverified email.
+  // Deferred slightly and strictly guarded by server `otpSent`, ref, and sessionStorage
+  // so rerenders, React StrictMode double-effects, and page refreshes never send duplicates.
+  useEffect(() => {
+    if (step !== 4 || !session || viewMode !== 'register') return;
+    if (['CONFIRMED', 'WAITLISTED', 'REJECTED', 'PAYMENT_PENDING'].includes(session.status)) return;
+
+    const now = Date.now();
+    const pendingSlots: Array<1 | 2 | 3> = [];
+    for (const p of session.participants) {
+      if (p.emailVerified || p.otpSent) continue;
+      const sendsRemaining = typeof p.otpSendsRemaining === 'number' ? p.otpSendsRemaining : 3;
+      if (sendsRemaining <= 0) continue;
+      const cooldownMs = p.resendAvailableAt ? new Date(p.resendAvailableAt).getTime() : 0;
+      if (cooldownMs > now) continue;
+
+      const emailKey = `${session.registrationId}:${p.slot}:${p.email.trim().toLowerCase()}`;
+      if (autoSentKeysRef.current.has(emailKey) || otpInFlightSlotsRef.current.has(p.slot)) continue;
+      let alreadyInStorage = false;
+      try {
+        alreadyInStorage = window.sessionStorage.getItem(`ic27_otp_sent_${emailKey}`) === '1';
+      } catch {
+        alreadyInStorage = false;
+      }
+      if (alreadyInStorage) continue;
+      pendingSlots.push(p.slot);
     }
-  }
+
+    if (pendingSlots.length === 0) return;
+    const timer = window.setTimeout(() => {
+      for (const slot of pendingSlots) {
+        void handleSendOtp(slot, { auto: true, targetSession: session });
+      }
+    }, 80);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [step, session, viewMode, handleSendOtp]);
 
   async function handleVerifyOtp(slot: 1 | 2 | 3) {
     if (!session) return;
@@ -2190,10 +2285,36 @@ export default function Ic27RegistrationClient() {
                                 name={`participant_${p.slot}_email`}
                                 type="email"
                                 className="hn-input-light"
-                                placeholder="Verified via OTP"
+                                placeholder="Auto-verified via OTP after saving"
                                 value={p.email}
-                                onChange={(e) => updateParticipant(p.slot, 'email', e.target.value)}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  updateParticipant(p.slot, 'email', nextVal);
+                                  setStep3EmailConfirmed((prev) => ({ ...prev, [p.slot]: false }));
+                                  const prevTimer = emailDebounceTimersRef.current[p.slot];
+                                  if (prevTimer) window.clearTimeout(prevTimer);
+                                  const normalized = nextVal.trim().toLowerCase();
+                                  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+                                    emailDebounceTimersRef.current[p.slot] = window.setTimeout(() => {
+                                      setStep3EmailConfirmed((prev) => ({ ...prev, [p.slot]: true }));
+                                    }, 700);
+                                  }
+                                }}
+                                onBlur={(e) => {
+                                  const prevTimer = emailDebounceTimersRef.current[p.slot];
+                                  if (prevTimer) window.clearTimeout(prevTimer);
+                                  const normalized = e.target.value.trim().toLowerCase();
+                                  setStep3EmailConfirmed((prev) => ({
+                                    ...prev,
+                                    [p.slot]: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized),
+                                  }));
+                                }}
                               />
+                              {step3EmailConfirmed[p.slot] && (
+                                <p className="hn-mono text-[10px] text-emerald-700 mt-1">
+                                  Valid email detected &mdash; OTP will be sent automatically on the next step.
+                                </p>
+                              )}
                             </div>
                             <div className="sm:col-span-2">
                               <label htmlFor={`p${p.slot}-college`} className="block hn-mono text-[10px] uppercase tracking-[0.14em] text-[#5C574F] mb-1.5">
@@ -2294,8 +2415,21 @@ export default function Ic27RegistrationClient() {
                         const cooldownSec = p.resendAvailableAt
                           ? Math.max(0, Math.ceil((new Date(p.resendAvailableAt).getTime() - nowTick) / 1000))
                           : 0;
+                        const maxSends = typeof p.otpMaxSends === 'number' ? p.otpMaxSends : 3;
+                        const sendsUsed = typeof p.otpSendsUsed === 'number' ? p.otpSendsUsed : p.otpSent ? 1 : 0;
+                        const sendsRemaining =
+                          typeof p.otpSendsRemaining === 'number'
+                            ? p.otpSendsRemaining
+                            : Math.max(0, maxSends - sendsUsed);
+                        const rateResetSec = p.otpRateLimitResetAt
+                          ? Math.max(0, Math.ceil((new Date(p.otpRateLimitResetAt).getTime() - nowTick) / 1000))
+                          : 0;
+                        const rateLimited = sendsRemaining <= 0 && rateResetSec > 0;
+                        const resetMin = Math.floor(rateResetSec / 60);
+                        const resetSecRem = String(rateResetSec % 60).padStart(2, '0');
                         const busy = Boolean(otpBusy[p.slot]);
                         const feedback = otpFeedback[p.slot];
+                        const showOtpInput = p.otpSent || feedback?.type === 'ok' || busy;
 
                         return (
                           <div
@@ -2321,43 +2455,69 @@ export default function Ic27RegistrationClient() {
                                 className={`hn-mono text-[10px] font-semibold uppercase tracking-[0.14em] px-2.5 py-1 border ${
                                   p.emailVerified
                                     ? 'border-emerald-700 text-emerald-800 bg-white'
-                                    : 'border-[#E8491D]/60 text-[#E8491D] bg-white'
+                                    : busy && !p.otpSent
+                                      ? 'border-sky-700 text-sky-800 bg-white'
+                                      : 'border-[#E8491D]/60 text-[#E8491D] bg-white'
                                 }`}
                               >
-                                {p.emailVerified ? 'Verified' : 'Pending'}
+                                {p.emailVerified ? 'Verified' : busy && !p.otpSent ? 'Sending...' : 'Pending'}
                               </span>
                             </div>
 
                             {!p.emailVerified && (
                               <div className="flex flex-col gap-3 pt-1">
-                                <div className="flex flex-wrap items-center gap-3">
-                                  <OtpDigitInput
-                                    slot={p.slot}
-                                    value={otpInputs[p.slot] || ''}
-                                    disabled={busy}
-                                    onChange={(next) => setOtpInputs((prev) => ({ ...prev, [p.slot]: next }))}
-                                  />
+                                {busy && !p.otpSent && (
+                                  <p className="hn-mono text-[11px] text-sky-800">
+                                    Sending 6-digit verification code automatically to {p.email}...
+                                  </p>
+                                )}
+
+                                {p.otpMaxAttemptsReached && (
+                                  <p className="text-xs font-medium text-red-800 bg-red-50 border border-red-200 px-3 py-2">
+                                    Maximum 5 incorrect attempts reached. This code has been invalidated &mdash; please request a new code when available.
+                                  </p>
+                                )}
+
+                                {showOtpInput && (
+                                  <div className="flex flex-wrap items-center gap-3">
+                                    <OtpDigitInput
+                                      slot={p.slot}
+                                      value={otpInputs[p.slot] || ''}
+                                      disabled={busy || Boolean(p.otpMaxAttemptsReached)}
+                                      onChange={(next) => setOtpInputs((prev) => ({ ...prev, [p.slot]: next }))}
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={busy || Boolean(p.otpMaxAttemptsReached) || (otpInputs[p.slot] || '').length !== 6}
+                                      onClick={() => handleVerifyOtp(p.slot)}
+                                      className="hn-btn-primary !py-2.5 !px-5 !text-[11px]"
+                                    >
+                                      Verify
+                                    </button>
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                   <button
                                     type="button"
-                                    disabled={busy || (otpInputs[p.slot] || '').length !== 6}
-                                    onClick={() => handleVerifyOtp(p.slot)}
-                                    className="hn-btn-primary !py-2.5 !px-5 !text-[11px]"
+                                    disabled={busy || cooldownSec > 0 || rateLimited}
+                                    onClick={() => handleSendOtp(p.slot)}
+                                    className="self-start hn-mono text-[11px] uppercase tracking-[0.14em] text-[#0A0A0C] underline underline-offset-4 hover:text-[#E8491D] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
                                   >
-                                    Verify
+                                    {rateLimited
+                                      ? `OTP limit reached — retry in ${resetMin}:${resetSecRem}`
+                                      : cooldownSec > 0
+                                        ? `Resend code in ${cooldownSec}s`
+                                        : p.otpSent
+                                          ? 'Resend 6-digit code'
+                                          : 'Send 6-digit code'}
                                   </button>
+                                  <span className="hn-mono text-[10px] text-[#5C574F]">
+                                    {rateLimited
+                                      ? `Max ${maxSends} sends / 15 min reached`
+                                      : `${sendsRemaining} of ${maxSends} sends remaining (15 min)`}
+                                  </span>
                                 </div>
-                                <button
-                                  type="button"
-                                  disabled={busy || cooldownSec > 0}
-                                  onClick={() => handleSendOtp(p.slot)}
-                                  className="self-start hn-mono text-[11px] uppercase tracking-[0.14em] text-[#0A0A0C] underline underline-offset-4 hover:text-[#E8491D] disabled:opacity-45 cursor-pointer"
-                                >
-                                  {cooldownSec > 0
-                                    ? `Resend code in ${cooldownSec}s`
-                                    : p.otpSent
-                                      ? 'Resend 6-digit code'
-                                      : 'Send 6-digit code'}
-                                </button>
                               </div>
                             )}
 

@@ -1,11 +1,21 @@
 import { NextResponse } from 'next/server';
-import { getClientIp } from '@/lib/rateLimit';
+import { checkRateLimit, getClientIp } from '@/lib/rateLimit';
 import { processRazorpayWebhook, ServiceError } from '@/lib/innovationChallengeService';
 
 export const dynamic = 'force-dynamic';
+const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const MAX_WEBHOOK_BYTES = 256 * 1024;
 
 export async function POST(request: Request) {
   const ip = getClientIp(request);
+  const rl = checkRateLimit(`ic27_webhook:${ip}`, { maxRequests: 180, windowMs: 60 * 1000 });
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many webhook requests.' },
+      { status: 429, headers: { ...noStore, 'Retry-After': String(rl.retryAfter || 60) } }
+    );
+  }
+
   const signatureHeader = request.headers.get('x-razorpay-signature');
   const eventIdHeader = request.headers.get('x-razorpay-event-id');
 
@@ -13,7 +23,11 @@ export async function POST(request: Request) {
   try {
     rawBody = await request.text();
   } catch {
-    return NextResponse.json({ error: 'Unable to read request body.' }, { status: 400 });
+    return NextResponse.json({ error: 'Unable to read request body.' }, { status: 400, headers: noStore });
+  }
+
+  if (rawBody.length > MAX_WEBHOOK_BYTES) {
+    return NextResponse.json({ error: 'Webhook payload too large.' }, { status: 413, headers: noStore });
   }
 
   try {
@@ -23,12 +37,12 @@ export async function POST(request: Request) {
       eventIdHeader,
       ipAddress: ip,
     });
-    return NextResponse.json(result, { headers: { 'Cache-Control': 'no-store' } });
+    return NextResponse.json(result, { headers: noStore });
   } catch (err) {
     if (err instanceof ServiceError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status: err.statusCode, headers: { 'Cache-Control': 'no-store' } }
+        { status: err.statusCode, headers: noStore }
       );
     }
     const e = err as { code?: string; message?: string };
@@ -41,7 +55,7 @@ export async function POST(request: Request) {
     });
     return NextResponse.json(
       { error: 'Webhook processing failed.' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: noStore }
     );
   }
 }
