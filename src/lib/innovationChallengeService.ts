@@ -1947,10 +1947,19 @@ export async function processRazorpayWebhook(
   return { ok: true, handled: false, status: 'UNHANDLED_EVENT' };
 }
 
+export const ADMIN_ARCHIVE_MARKER = '[ARCHIVED_BY_ADMIN';
+
+export function isAdminArchivedRegistration(
+  reg: Pick<InnovationRegistration, 'status' | 'adminNotes'>
+): boolean {
+  return reg.status === 'CANCELLED' && String(reg.adminNotes || '').includes(ADMIN_ARCHIVE_MARKER);
+}
+
 export function computeAdminAnalyticsFromData(
   regs: InnovationRegistration[],
   payments: PaymentTransactionRecord[]
 ): AdminRegistrationSummary {
+  const activeRegs = regs.filter((r) => !isAdminArchivedRegistration(r));
 
   const themeCounts = new Map<ChallengeThemeId, number>();
   for (const t of IC27_CHALLENGE_THEMES) {
@@ -1961,7 +1970,7 @@ export function computeAdminAnalyticsFromData(
   let emailsSent = 0;
   let emailsFailed = 0;
 
-  for (const r of regs) {
+  for (const r of activeRegs) {
     const canonicalTheme = resolveCanonicalThemeId(r.themeId) || r.themeId;
     themeCounts.set(canonicalTheme, (themeCounts.get(canonicalTheme) || 0) + 1);
     if (r.confirmationEmailStatus === 'SENT') emailsSent++;
@@ -1978,29 +1987,30 @@ export function computeAdminAnalyticsFromData(
     }
   }
 
+  // Keep ALL CAPTURED payments in revenue total for accurate financial reconciliation
   const collectedRevenueInr =
     payments
       .filter((p) => p.status === 'CAPTURED')
       .reduce((sum, p) => sum + p.amountPaise, 0) / 100;
 
   return {
-    total: regs.length,
-    twoMemberCount: regs.filter((r) => (r.teamSize === 2 || r.participants.length === 2)).length,
-    threeMemberCount: regs.filter((r) => (r.teamSize === 3 || r.participants.length === 3)).length,
-    confirmed: regs.filter((r) => r.status === 'CONFIRMED').length,
-    paymentPending: regs.filter((r) => r.status === 'PAYMENT_PENDING').length,
-    verifying: regs.filter((r) => r.status === 'VERIFYING').length,
-    waitlisted: regs.filter((r) => r.status === 'WAITLISTED').length,
-    rejected: regs.filter((r) => r.status === 'REJECTED').length,
-    duplicateFlagged: regs.filter((r) => r.duplicateFlag).length,
-    zeroFeeCount: regs.filter((r) => r.internalFeeTier === 'CUUP_VERIFIED_WAIVED').length,
-    paidFeeCount: regs.filter((r) => r.internalFeeTier === 'EXTERNAL_STANDARD_FEE').length,
-    couponUsedCount: regs.filter((r) => Boolean(r.couponCode) && r.discountAmountInr > 0).length,
-    totalDiscountInr: regs.reduce((sum, r) => sum + (r.discountAmountInr || 0), 0),
+    total: activeRegs.length,
+    twoMemberCount: activeRegs.filter((r) => (r.teamSize === 2 || r.participants.length === 2)).length,
+    threeMemberCount: activeRegs.filter((r) => (r.teamSize === 3 || r.participants.length === 3)).length,
+    confirmed: activeRegs.filter((r) => r.status === 'CONFIRMED').length,
+    paymentPending: activeRegs.filter((r) => r.status === 'PAYMENT_PENDING').length,
+    verifying: activeRegs.filter((r) => r.status === 'VERIFYING').length,
+    waitlisted: activeRegs.filter((r) => r.status === 'WAITLISTED').length,
+    rejected: activeRegs.filter((r) => r.status === 'REJECTED').length,
+    duplicateFlagged: activeRegs.filter((r) => r.duplicateFlag).length,
+    zeroFeeCount: activeRegs.filter((r) => r.internalFeeTier === 'CUUP_VERIFIED_WAIVED').length,
+    paidFeeCount: activeRegs.filter((r) => r.internalFeeTier === 'EXTERNAL_STANDARD_FEE').length,
+    couponUsedCount: activeRegs.filter((r) => Boolean(r.couponCode) && r.discountAmountInr > 0).length,
+    totalDiscountInr: activeRegs.reduce((sum, r) => sum + (r.discountAmountInr || 0), 0),
     collectedRevenueInr,
-    pptSubmittedCount: regs.filter((r) => r.round1Status && r.round1Status !== 'NOT_SUBMITTED').length,
-    shortlistedCount: regs.filter((r) => r.round1Status === 'SHORTLISTED').length,
-    round2QualifiedCount: regs.filter((r) =>
+    pptSubmittedCount: activeRegs.filter((r) => r.round1Status && r.round1Status !== 'NOT_SUBMITTED').length,
+    shortlistedCount: activeRegs.filter((r) => r.round1Status === 'SHORTLISTED').length,
+    round2QualifiedCount: activeRegs.filter((r) =>
       ['QUALIFIED', 'FINALIST', 'PRESENTED'].includes(r.round2Status || '')
     ).length,
     byTheme: IC27_CHALLENGE_THEMES.map((t) => ({
@@ -3350,4 +3360,80 @@ export async function updateAdminRegistrationStatus(params: {
   });
 
   return reg;
+}
+
+/**
+ * Safely deletes (soft-deletes / archives) a team registration from active views.
+ *
+ * CRITICAL DATA SAFETY:
+ * Child tables (`ic27_participants`, `ic27_email_otps`, `ic27_payment_transactions`,
+ * `ic27_round1_submissions`, `ic27_email_outbox`) all define `ON DELETE CASCADE`.
+ * Running SQL `DELETE FROM ic27_registrations` would erase financial, webhook,
+ * submission, and historical audit evidence.
+ *
+ * Marking `status = 'CANCELLED'` with an explicit `[ARCHIVED_BY_ADMIN ...]` marker
+ * preserves every child record while freeing the active team-name unique index
+ * (`uq_ic27_active_team_name` excludes `CANCELLED`) and hiding the team from default
+ * admin lists and KPI totals.
+ */
+export async function deleteTeamRegistrationByAdmin(params: {
+  registrationId: string;
+  reason?: string;
+  actor: string;
+  ipAddress: string;
+}): Promise<{ registration: InnovationRegistration; alreadyDeleted: boolean }> {
+  const cleanId = sanitizePlainText(params.registrationId, 160);
+  if (!cleanId) {
+    throw new ServiceError('Registration ID is required.', 400, 'MISSING_REGISTRATION_ID');
+  }
+
+  const reg = await innovationChallengeDb.getRegistrationById(cleanId);
+  if (!reg) {
+    throw new ServiceError('Registration not found.', 404, 'NOT_FOUND');
+  }
+
+  if (isAdminArchivedRegistration(reg)) {
+    return { registration: reg, alreadyDeleted: true };
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevStatus = reg.status;
+  const cleanReason = sanitizePlainText(params.reason || '', 260);
+  const safeActor = sanitizePlainText(params.actor || 'admin', 80) || 'admin';
+  const marker = `${ADMIN_ARCHIVE_MARKER} at=${nowIso} by=${safeActor}]${cleanReason ? ` Reason: ${cleanReason}` : ''}`;
+  const prevNotes = String(reg.adminNotes || '').trim();
+  const nextNotes = (prevNotes ? `${marker}\n${prevNotes}` : marker).slice(0, 1000);
+
+  reg.status = 'CANCELLED';
+  reg.adminNotes = nextNotes;
+  reg.updatedAt = nowIso;
+
+  await innovationChallengeDb.updateRegistrationStatusFields({
+    id: reg.id,
+    status: reg.status,
+    adminNotes: reg.adminNotes,
+    confirmedAt: reg.confirmedAt,
+    updatedAt: reg.updatedAt,
+  });
+
+  await logAudit({
+    registrationId: reg.id,
+    action: 'ADMIN_TEAM_DELETED',
+    actor: safeActor,
+    actorType: 'ADMIN',
+    details: `Soft-deleted team "${reg.teamName}" (${reg.registrationCode || reg.id}) from status ${prevStatus} -> CANCELLED (child records preserved)${cleanReason ? ` | reason: ${cleanReason}` : ''}`,
+    metadata: {
+      teamName: reg.teamName,
+      registrationCode: reg.registrationCode,
+      prevStatus,
+      paymentStatus: reg.paymentStatus,
+      feeAmountInr: reg.feeAmountInr,
+      reason: cleanReason || null,
+      softDelete: true,
+      deletedAt: nowIso,
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return { registration: reg, alreadyDeleted: false };
 }

@@ -183,6 +183,10 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
   const [round2Filter, setRound2Filter] = useState('ALL');
 
   const [selectedReg, setSelectedReg] = useState<AdminRegistrationRow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AdminRegistrationRow | null>(null);
+  const [deleteReasonDraft, setDeleteReasonDraft] = useState('');
+  const [deleteConfirmedCheck, setDeleteConfirmedCheck] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [adminNotesDraft, setAdminNotesDraft] = useState('');
   const [r1StatusDraft, setR1StatusDraft] = useState<Round1SubmissionStatus>('NOT_SUBMITTED');
   const [r2StatusDraft, setR2StatusDraft] = useState<Round2Status>('NOT_QUALIFIED');
@@ -403,11 +407,11 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
     if (!autoSync) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      if (selectedReg) return;
+      if (selectedReg || deleteTarget) return;
       void fetchAdminSnapshot(true);
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [autoSync, selectedReg, fetchAdminSnapshot]);
+  }, [autoSync, selectedReg, deleteTarget, fetchAdminSnapshot]);
 
   function openManageModal(r: AdminRegistrationRow) {
     setSelectedReg(r);
@@ -425,6 +429,127 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
     setCertEligibleDraft(Boolean(r.certificateEligible));
     setAwsVerifiedDraft(Boolean(r.awsIntegrationVerified || r.round1Submission?.awsIntegrationVerified));
     setAwsReviewNotesDraft(r.awsReviewNotes || r.round1Submission?.awsReviewNotes || '');
+  }
+
+  function openDeleteModal(r: AdminRegistrationRow) {
+    setDeleteTarget(r);
+    setDeleteReasonDraft('');
+    setDeleteConfirmedCheck(false);
+    setError(null);
+  }
+
+  function closeDeleteModal() {
+    if (deleting) return;
+    setDeleteTarget(null);
+    setDeleteReasonDraft('');
+    setDeleteConfirmedCheck(false);
+  }
+
+  async function handleConfirmDeleteTeam() {
+    if (!deleteTarget || !deleteConfirmedCheck) return;
+    if (saveInFlightRef.current || deleting) return;
+    saveInFlightRef.current = true;
+    setDeleting(true);
+    setSaving(true);
+    setNotice(null);
+    setError(null);
+    const target = deleteTarget;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch('/api/admin/innovation-challenge-2027', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          registrationId: target.id,
+          reason: deleteReasonDraft.trim() || undefined,
+        }),
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Failed to delete team registration.');
+        return;
+      }
+
+      const wasArchived = target.status === 'CANCELLED' && String(target.adminNotes || '').includes('[ARCHIVED_BY_ADMIN');
+      if (statusFilter === 'CANCELLED') {
+        setRegistrations((prev) =>
+          prev.map((r) =>
+            r.id === target.id && data.registration
+              ? { ...r, ...data.registration, transactions: r.transactions, round1Submission: r.round1Submission }
+              : r
+          )
+        );
+      } else {
+        setRegistrations((prev) => prev.filter((r) => r.id !== target.id));
+        setPagination((prev) => ({
+          ...prev,
+          totalFiltered: Math.max(0, prev.totalFiltered - 1),
+        }));
+      }
+
+      if (!wasArchived && !data.alreadyDeleted) {
+        const size = target.teamSize === 2 || target.teamSize === 3 ? target.teamSize : target.participants.length;
+        const r2Qualified = ['QUALIFIED', 'FINALIST', 'PRESENTED'].includes(target.round2Status || '');
+        setSummary((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            total: Math.max(0, prev.total - 1),
+            twoMemberCount: size === 2 ? Math.max(0, prev.twoMemberCount - 1) : prev.twoMemberCount,
+            threeMemberCount: size === 3 ? Math.max(0, prev.threeMemberCount - 1) : prev.threeMemberCount,
+            confirmed: target.status === 'CONFIRMED' ? Math.max(0, prev.confirmed - 1) : prev.confirmed,
+            zeroFeeCount:
+              target.internalFeeTier === 'CUUP_VERIFIED_WAIVED'
+                ? Math.max(0, prev.zeroFeeCount - 1)
+                : prev.zeroFeeCount,
+            paidFeeCount:
+              target.internalFeeTier === 'EXTERNAL_STANDARD_FEE'
+                ? Math.max(0, prev.paidFeeCount - 1)
+                : prev.paidFeeCount,
+            couponUsedCount:
+              target.couponCode && target.discountAmountInr > 0
+                ? Math.max(0, (prev.couponUsedCount || 0) - 1)
+                : prev.couponUsedCount,
+            shortlistedCount:
+              target.round1Status === 'SHORTLISTED'
+                ? Math.max(0, prev.shortlistedCount - 1)
+                : prev.shortlistedCount,
+            round2QualifiedCount: r2Qualified
+              ? Math.max(0, prev.round2QualifiedCount - 1)
+              : prev.round2QualifiedCount,
+          };
+        });
+      }
+
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setNotice(
+        data.alreadyDeleted
+          ? `Team "${target.teamName}" was already archived.`
+          : `Team "${target.teamName}" (${target.registrationCode || target.id}) was safely removed from active registrations. Payment, PPT, and audit records were preserved.`
+      );
+      setDeleteTarget(null);
+      setDeleteReasonDraft('');
+      setDeleteConfirmedCheck(false);
+      if (selectedReg?.id === target.id) {
+        setSelectedReg(null);
+      }
+    } catch (err) {
+      setError(
+        (err as { name?: string })?.name === 'AbortError'
+          ? 'Delete request timed out. Please refresh to verify team status before retrying.'
+          : 'Network error deleting team registration.'
+      );
+    } finally {
+      window.clearTimeout(timeoutId);
+      saveInFlightRef.current = false;
+      setDeleting(false);
+      setSaving(false);
+    }
   }
 
   async function handleSaveCoupon(e: React.FormEvent) {
@@ -1151,6 +1276,7 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
               <option value="VERIFYING">Verifying</option>
               <option value="WAITLISTED">Waitlisted</option>
               <option value="REJECTED">Rejected</option>
+              <option value="CANCELLED">Archived / Deleted</option>
             </select>
             <select
               className="px-2.5 py-2 border border-slate-300 rounded text-xs bg-white"
@@ -1362,13 +1488,25 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                           </span>
                         </td>
                         <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => openManageModal(r)}
-                            className="text-[#146EF5] hover:underline font-semibold cursor-pointer"
-                          >
-                            Review
-                          </button>
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => openManageModal(r)}
+                              className="text-[#146EF5] hover:underline font-semibold cursor-pointer"
+                            >
+                              Review
+                            </button>
+                            {!(r.status === 'CANCELLED' && String(r.adminNotes || '').includes('[ARCHIVED_BY_ADMIN')) && (
+                              <button
+                                type="button"
+                                disabled={deleting}
+                                onClick={() => openDeleteModal(r)}
+                                className="text-rose-600 hover:text-rose-800 hover:underline font-semibold cursor-pointer disabled:opacity-40"
+                              >
+                                Delete Team
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2356,9 +2494,21 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
             </div>
 
             <div className="flex flex-wrap justify-between items-center gap-3 pt-3 border-t border-slate-200">
-              <div className="text-[11px] text-slate-500">
-                Confirm Email: <strong>{selectedReg.confirmationEmailStatus}</strong> · Receipt:{' '}
-                <strong>{selectedReg.receiptEmailStatus}</strong>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="text-[11px] text-slate-500">
+                  Confirm Email: <strong>{selectedReg.confirmationEmailStatus}</strong> · Receipt:{' '}
+                  <strong>{selectedReg.receiptEmailStatus}</strong>
+                </div>
+                {!(selectedReg.status === 'CANCELLED' && String(selectedReg.adminNotes || '').includes('[ARCHIVED_BY_ADMIN')) && (
+                  <button
+                    type="button"
+                    disabled={saving || deleting}
+                    onClick={() => openDeleteModal(selectedReg)}
+                    className="px-2.5 py-1.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Delete Team
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
@@ -2386,6 +2536,142 @@ export default function AdminInnovationChallengeManager({ token }: { token: stri
                   Reject Reg
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECURE DELETE TEAM CONFIRMATION MODAL */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-team-modal-title"
+        >
+          <div className="bg-white rounded-lg max-w-lg w-full p-6 space-y-4 shadow-2xl border border-rose-200">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-rose-600">
+                  Admin Action · Requires Confirmation
+                </div>
+                <h3 id="delete-team-modal-title" className="text-lg font-display font-black text-slate-900 mt-0.5">
+                  Delete Team Registration
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={closeDeleteModal}
+                className="text-slate-400 hover:text-slate-800 text-xl font-bold cursor-pointer disabled:opacity-40"
+                aria-label="Close modal"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-md p-3.5 space-y-2 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Team Name</span>
+                  <span className="font-bold text-slate-900">{deleteTarget.teamName}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Registration ID</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {deleteTarget.registrationCode || deleteTarget.id}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Team Leader</span>
+                  <span className="text-slate-800">
+                    {deleteTarget.participants[0]?.fullName || 'N/A'}
+                  </span>
+                  <span className="block font-mono text-[11px] text-slate-500 break-all">
+                    {deleteTarget.participants[0]?.email || ''}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Size &amp; Status</span>
+                  <span className="text-slate-800 font-semibold">
+                    {deleteTarget.teamSize || deleteTarget.participants.length} Members · {deleteTarget.status}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Payment</span>
+                  <span className="text-slate-800 font-semibold">
+                    {deleteTarget.paymentStatus}
+                    {deleteTarget.feeAmountInr > 0 ? ` (₹${deleteTarget.feeAmountInr})` : ''}
+                  </span>
+                  {(deleteTarget.latestGatewayPaymentId || deleteTarget.latestGatewayOrderId) && (
+                    <span className="block font-mono text-[10px] text-slate-500 break-all">
+                      {deleteTarget.latestGatewayPaymentId || deleteTarget.latestGatewayOrderId}
+                    </span>
+                  )}
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase font-bold">Round 1 PPT</span>
+                  <span className="text-slate-800 font-semibold">
+                    {(deleteTarget.round1Status || 'NOT_SUBMITTED').replace('_', ' ')}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900 leading-relaxed">
+              <strong>Data Safety Notice:</strong> This safely archives the team as <code className="font-mono font-bold">CANCELLED</code>,
+              removes it from active listings and KPI counts, and frees the team name. Underlying participant, payment,
+              webhook, PPT submission, and audit log records remain <strong>preserved</strong> for financial reconciliation.
+            </div>
+
+            <div>
+              <label htmlFor="delete-team-reason" className="block text-xs font-bold text-slate-700 mb-1">
+                Reason for deletion (optional, recorded in audit log)
+              </label>
+              <input
+                id="delete-team-reason"
+                type="text"
+                maxLength={260}
+                disabled={deleting}
+                placeholder="e.g. Duplicate test registration, withdrawn by team leader..."
+                value={deleteReasonDraft}
+                onChange={(e) => setDeleteReasonDraft(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded text-xs focus:outline-none focus:border-rose-500 disabled:bg-slate-100"
+              />
+            </div>
+
+            <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={deleteConfirmedCheck}
+                disabled={deleting}
+                onChange={(e) => setDeleteConfirmedCheck(e.target.checked)}
+                className="mt-0.5 accent-rose-600"
+              />
+              <span>
+                I confirm I want to remove <strong>{deleteTarget.teamName}</strong> (
+                <code className="font-mono">{deleteTarget.registrationCode || deleteTarget.id}</code>) from active
+                HACKNOVA 2027 registrations.
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={closeDeleteModal}
+                className="px-4 py-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!deleteConfirmedCheck || deleting}
+                onClick={handleConfirmDeleteTeam}
+                className="px-4 py-2 rounded bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {deleting ? 'Deleting...' : 'Confirm Delete Team'}
+              </button>
             </div>
           </div>
         </div>

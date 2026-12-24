@@ -6,7 +6,7 @@ import {
   verifyAdminToken,
 } from '@/lib/adminAuth';
 import { innovationChallengeDb } from '@/lib/innovationChallengeDb';
-import { logAudit } from '@/lib/innovationChallengeService';
+import { isAdminArchivedRegistration, logAudit } from '@/lib/innovationChallengeService';
 import { escapeCsvCell } from '@/lib/collaborationSecurity';
 import { getThemeById } from '@/lib/innovationChallengeConfig';
 import { getClientIp } from '@/lib/rateLimit';
@@ -29,9 +29,11 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const teamSizeParam = (url.searchParams.get('teamSize') || '').trim();
     const roundFilter = (url.searchParams.get('round') || '').trim().toLowerCase();
+    const includeArchived = url.searchParams.get('includeArchived') === '1';
 
     const allRegs = await innovationChallengeDb.listRegistrations();
     const regs = allRegs.filter((r) => {
+      if (!includeArchived && isAdminArchivedRegistration(r)) return false;
       if (teamSizeParam === '2' || teamSizeParam === '3') {
         const effectiveSize = r.teamSize === 2 || r.teamSize === 3 ? r.teamSize : r.participants.length;
         if (String(effectiveSize) !== teamSizeParam) return false;

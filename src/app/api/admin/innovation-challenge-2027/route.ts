@@ -8,7 +8,9 @@ import {
 import { getIc27DatabaseStatus, innovationChallengeDb } from '@/lib/innovationChallengeDb';
 import {
   computeAdminAnalyticsFromData,
+  deleteTeamRegistrationByAdmin,
   dispatchTeamNotificationEmail,
+  isAdminArchivedRegistration,
   logAudit,
   publishWinnersAndResults,
   reviewRound1AndRound2,
@@ -63,6 +65,7 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const search = (url.searchParams.get('search') || '').trim().toLowerCase();
     const statusFilter = (url.searchParams.get('status') || '').trim().toUpperCase();
+    const includeArchived = url.searchParams.get('includeArchived') === '1' || statusFilter === 'CANCELLED';
     const themeFilter = (url.searchParams.get('theme') || '').trim().toLowerCase();
     const teamSizeFilter = (url.searchParams.get('teamSize') || '').trim();
     const round1Filter = (url.searchParams.get('round1') || '').trim().toUpperCase();
@@ -89,6 +92,7 @@ export async function GET(request: Request) {
     const submissionByReg = new Map(submissions.map((s) => [s.registrationId, s]));
 
     const filtered = allRegs.filter((r) => {
+      if (!includeArchived && isAdminArchivedRegistration(r)) return false;
       if (statusFilter && statusFilter !== 'ALL' && r.status !== statusFilter) return false;
       if (themeFilter && themeFilter !== 'all') {
         const canonical = resolveCanonicalThemeId(r.themeId) || r.themeId;
@@ -415,6 +419,23 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ success: true, registration: safe }, { headers: noStore });
     }
 
+    if (body?.action === 'delete_team') {
+      const registrationId = sanitizePlainText(body?.registrationId, 160);
+      const reason = typeof body?.reason === 'string' ? body.reason : undefined;
+      const { registration: updated, alreadyDeleted } = await deleteTeamRegistrationByAdmin({
+        registrationId,
+        reason,
+        actor,
+        ipAddress: ip,
+      });
+      const safe = { ...updated };
+      delete (safe as Partial<typeof updated>).sessionTokenHash;
+      return NextResponse.json(
+        { success: true, alreadyDeleted, registration: safe },
+        { headers: noStore }
+      );
+    }
+
     return NextResponse.json({ error: 'Unsupported admin action.' }, { status: 400, headers: noStore });
   } catch (err) {
     if (err instanceof ServiceError) {
@@ -428,6 +449,67 @@ export async function PATCH(request: Request) {
     console.error('[IC27] PATCH /admin failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
     return NextResponse.json(
       { error: 'Unable to update Innovation Challenge record.' },
+      { status: 500, headers: noStore }
+    );
+  }
+}
+
+export async function DELETE(request: Request) {
+  if (!isAuthorizedAdmin(request)) {
+    return unauthorizedAdminResponse();
+  }
+
+  const actor = getAdminActor(request);
+  const ip = getClientIp(request);
+
+  try {
+    const url = new URL(request.url);
+    let registrationId = sanitizePlainText(url.searchParams.get('registrationId') || '', 160);
+    let reason = sanitizePlainText(url.searchParams.get('reason') || '', 260);
+
+    if (!registrationId) {
+      try {
+        const body = (await request.json()) as Record<string, unknown>;
+        registrationId = sanitizePlainText(body?.registrationId, 160);
+        if (typeof body?.reason === 'string') {
+          reason = sanitizePlainText(body.reason, 260);
+        }
+      } catch {
+        // Ignore empty body when query param missing; validation below returns 400
+      }
+    }
+
+    if (!registrationId) {
+      return NextResponse.json(
+        { error: 'registrationId is required.' },
+        { status: 400, headers: noStore }
+      );
+    }
+
+    const { registration: updated, alreadyDeleted } = await deleteTeamRegistrationByAdmin({
+      registrationId,
+      reason,
+      actor,
+      ipAddress: ip,
+    });
+    const safe = { ...updated };
+    delete (safe as Partial<typeof updated>).sessionTokenHash;
+    return NextResponse.json(
+      { success: true, alreadyDeleted, registration: safe },
+      { headers: noStore }
+    );
+  } catch (err) {
+    if (err instanceof ServiceError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: err.statusCode, headers: noStore }
+      );
+    }
+    const e = err as { code?: string; message?: string };
+    const safeMsg = String(e?.message || err).replace(/postgres(ql)?:\/\/\S+/gi, '[REDACTED_URL]').slice(0, 300);
+    console.error('[IC27] DELETE /admin failed:', { code: e?.code || 'UNKNOWN', message: safeMsg });
+    return NextResponse.json(
+      { error: 'Unable to delete team registration.' },
       { status: 500, headers: noStore }
     );
   }
