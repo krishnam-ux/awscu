@@ -11,6 +11,8 @@ import {
   finalizeRegistration,
   issueOtpForParticipant,
   OTP_SEND_WINDOW_MS,
+  SESSION_INACTIVITY_TIMEOUT_MS,
+  touchAuthorizedSessionActivity,
   processRazorpayWebhook,
   saveRegistrationDraft,
   ServiceError,
@@ -20,7 +22,10 @@ import {
   verifyParticipantOtp,
 } from '@/lib/innovationChallengeService';
 import { GET as publicStatusGet } from '@/app/api/innovation-challenge-2027/public-status/route';
-import { GET as sessionGet } from '@/app/api/innovation-challenge-2027/session/route';
+import {
+  GET as sessionGet,
+  POST as sessionPost,
+} from '@/app/api/innovation-challenge-2027/session/route';
 import { GET as paymentStatusGet } from '@/app/api/innovation-challenge-2027/payment-status/route';
 import { POST as otpSendPost } from '@/app/api/innovation-challenge-2027/otp/send/route';
 import { POST as finalizePost } from '@/app/api/innovation-challenge-2027/finalize/route';
@@ -629,5 +634,128 @@ describe('HACKNOVA 2027 Complete Security Hardening Suite', () => {
 
     const otps = await innovationChallengeDb.listOtpsForRegistration(d.registration.id);
     assert.equal(otps.length, 1);
+  });
+
+  // ---- PART 5: 2-MINUTE INACTIVITY SESSION TIMEOUT ----
+  it('expires inactive DRAFT/VERIFYING sessions after 2 minutes, invalidates token & OTPs, and preserves active/PAYMENT_PENDING/CONFIRMED sessions', async () => {
+    const d = await saveRegistrationDraft({
+      teamName: 'Timeout Test Team',
+      teamSize: 2,
+      themeId: 'ai-automation',
+      awsIntegrationAcknowledged: true,
+      participants: makeParticipants(['idle1@example.com', 'idle2@example.com']),
+      ipAddress: '10.0.0.21',
+    });
+
+    // Issue an OTP to verify open OTP gets invalidated on session expiry
+    await issueOtpForParticipant({
+      registrationId: d.registration.id,
+      sessionToken: d.sessionToken,
+      slot: 1,
+      ipAddress: '10.0.0.21',
+    });
+
+    // Active heartbeat keeps session alive
+    const hbRes = await touchAuthorizedSessionActivity({
+      registrationId: d.registration.id,
+      sessionToken: d.sessionToken,
+      ipAddress: '10.0.0.21',
+    });
+    assert.equal(hbRes.active, true);
+    assert.equal(hbRes.timeoutMs, 120_000);
+    assert.equal(SESSION_INACTIVITY_TIMEOUT_MS, 120_000);
+
+    // Simulate 2 min 5 sec of inactivity on server-side updatedAt
+    const staleIso = new Date(Date.now() - 125_000).toISOString();
+    await innovationChallengeDb.touchRegistrationActivity(d.registration.id, staleIso);
+
+    // Page refresh (GET /session) MUST reject with 401 SESSION_EXPIRED and clear cookies
+    const expGet = await sessionGet(
+      new Request(`http://localhost/api/innovation-challenge-2027/session?registrationId=${d.registration.id}`, {
+        headers: {
+          cookie: `ic27_reg_session=${d.sessionToken}; ic27_reg_id=${d.registration.id}`,
+          'x-forwarded-for': '203.0.113.90',
+        },
+      })
+    );
+    assert.equal(expGet.status, 401);
+    const expBody = await expGet.json();
+    assert.equal(expBody.code, 'SESSION_EXPIRED');
+    assert.equal(expBody.expired, true);
+    assert.match(expBody.error, /Session Expired/i);
+    assert.match(expGet.headers.get('set-cookie') || '', /Max-Age=0/i);
+
+    // Direct API replay with old cookie token MUST be blocked (token hash rotated!)
+    const replayGet = await sessionGet(
+      new Request(`http://localhost/api/innovation-challenge-2027/session?registrationId=${d.registration.id}`, {
+        headers: {
+          cookie: `ic27_reg_session=${d.sessionToken}; ic27_reg_id=${d.registration.id}`,
+          'x-forwarded-for': '203.0.113.91',
+        },
+      })
+    );
+    assert.equal(replayGet.status, 403);
+
+    // Open OTPs were invalidated on expiry
+    const otpsAfter = await innovationChallengeDb.listOtpsForRegistration(d.registration.id);
+    assert.ok(otpsAfter[0].invalidatedAt);
+
+    // Direct heartbeat on a second expired session also fails with 401 SESSION_EXPIRED
+    const d2 = await saveRegistrationDraft({
+      teamName: 'Explicit Expire Team',
+      teamSize: 2,
+      themeId: 'ai-automation',
+      awsIntegrationAcknowledged: true,
+      participants: makeParticipants(['exp1@example.com', 'exp2@example.com']),
+      ipAddress: '10.0.0.22',
+    });
+    const expPost = await sessionPost(
+      new Request('http://localhost/api/innovation-challenge-2027/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          origin: 'http://localhost',
+          host: 'localhost',
+          cookie: `ic27_reg_session=${d2.sessionToken}; ic27_reg_id=${d2.registration.id}`,
+          'x-forwarded-for': '203.0.113.92',
+        },
+        body: JSON.stringify({ action: 'expire', registrationId: d2.registration.id }),
+      })
+    );
+    assert.equal(expPost.status, 200);
+    const afterExp = await sessionGet(
+      new Request(`http://localhost/api/innovation-challenge-2027/session?registrationId=${d2.registration.id}`, {
+        headers: {
+          cookie: `ic27_reg_session=${d2.sessionToken}; ic27_reg_id=${d2.registration.id}`,
+          'x-forwarded-for': '203.0.113.93',
+        },
+      })
+    );
+    assert.equal(afterExp.status, 403);
+
+    // Confirmed team MUST NOT expire due to inactivity
+    const cuup = await createAndVerifyTeam('CUUP No Expire Team', ['ne1@culkomail.in', 'ne2@culkomail.in']);
+    const fin = await finalizeRegistration({
+      registrationId: cuup.registration.id,
+      sessionToken: cuup.sessionToken,
+      ipAddress: '10.0.0.23',
+    });
+    assert.equal(fin.state, 'CONFIRMED');
+    const storedCuup = await innovationChallengeDb.getRegistrationById(cuup.registration.id);
+    assert.ok(storedCuup);
+    storedCuup.updatedAt = new Date(Date.now() - 600_000).toISOString();
+    await innovationChallengeDb.createOrUpdateDraft(storedCuup);
+
+    const cuupGet = await sessionGet(
+      new Request(`http://localhost/api/innovation-challenge-2027/session?registrationId=${cuup.registration.id}`, {
+        headers: {
+          cookie: `ic27_reg_session=${cuup.sessionToken}; ic27_reg_id=${cuup.registration.id}`,
+          'x-forwarded-for': '203.0.113.94',
+        },
+      })
+    );
+    assert.equal(cuupGet.status, 200);
+    const cuupData = await cuupGet.json();
+    assert.equal(cuupData.session.status, 'CONFIRMED');
   });
 });

@@ -1380,6 +1380,76 @@ export const innovationChallengeDb = {
     });
   },
 
+  async touchRegistrationActivity(id: string, updatedAt: string): Promise<boolean> {
+    if (memoryModeEnabled) {
+      const found = memoryStore.registrations.find(
+        (r) => r.id === id && (r.status === 'DRAFT' || r.status === 'VERIFYING')
+      );
+      if (!found) return false;
+      found.updatedAt = updatedAt;
+      return true;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        UPDATE ic27_registrations
+        SET updated_at = ${updatedAt}
+        WHERE id = ${id}
+          AND status IN ('DRAFT', 'VERIFYING')
+        RETURNING id
+      `;
+      return rows.length > 0;
+    }
+    return withCollectionLock(FILES.registrations, async () => {
+      const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+      const idx = list.findIndex(
+        (r) => r.id === id && (r.status === 'DRAFT' || r.status === 'VERIFYING')
+      );
+      if (idx < 0) return false;
+      list[idx] = { ...list[idx], updatedAt };
+      await writeJsonFile(FILES.registrations, list);
+      return true;
+    });
+  },
+
+  async invalidateRegistrationSession(
+    id: string,
+    revokedTokenHash: string,
+    updatedAt: string
+  ): Promise<boolean> {
+    if (memoryModeEnabled) {
+      const found = memoryStore.registrations.find(
+        (r) => r.id === id && (r.status === 'DRAFT' || r.status === 'VERIFYING')
+      );
+      if (!found) return false;
+      found.sessionTokenHash = revokedTokenHash;
+      found.updatedAt = updatedAt;
+      return true;
+    }
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      const rows = await sql`
+        UPDATE ic27_registrations
+        SET session_token_hash = ${revokedTokenHash},
+            updated_at = ${updatedAt}
+        WHERE id = ${id}
+          AND status IN ('DRAFT', 'VERIFYING')
+        RETURNING id
+      `;
+      return rows.length > 0;
+    }
+    return withCollectionLock(FILES.registrations, async () => {
+      const list = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+      const idx = list.findIndex(
+        (r) => r.id === id && (r.status === 'DRAFT' || r.status === 'VERIFYING')
+      );
+      if (idx < 0) return false;
+      list[idx] = { ...list[idx], sessionTokenHash: revokedTokenHash, updatedAt };
+      await writeJsonFile(FILES.registrations, list);
+      return true;
+    });
+  },
+
   /**
    * Fast single-row Round 1 / Round 2 review update on ic27_registrations without touching participants.
    */

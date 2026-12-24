@@ -1070,6 +1070,7 @@ export default function Ic27RegistrationClient() {
   const [participants, setParticipants] = useState<ParticipantFormState[]>(EMPTY_PARTICIPANTS);
 
   const [session, setSession] = useState<PublicRegistrationSessionView | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [otpInputs, setOtpInputs] = useState<Record<1 | 2 | 3, string>>({ 1: '', 2: '', 3: '' });
   const [otpBusy, setOtpBusy] = useState<Record<number, boolean>>({});
   const [otpFeedback, setOtpFeedback] = useState<Record<number, { type: 'ok' | 'err'; text: string } | null>>({});
@@ -1098,6 +1099,9 @@ export default function Ic27RegistrationClient() {
   const checkoutOpenRef = useRef(false);
   const autoSentKeysRef = useRef<Set<string>>(new Set());
   const otpInFlightSlotsRef = useRef<Set<number>>(new Set());
+  const lastActivityRef = useRef<number>(0);
+  const lastHeartbeatSentRef = useRef<number>(0);
+  const expiryTriggeredRef = useRef<boolean>(false);
   const [step3EmailConfirmed, setStep3EmailConfirmed] = useState<Record<number, boolean>>({});
   const emailDebounceTimersRef = useRef<Record<number, number>>({});
 
@@ -1118,6 +1122,129 @@ export default function Ic27RegistrationClient() {
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  const handleSessionExpired = useCallback((notifyServer: boolean) => {
+    if (expiryTriggeredRef.current) return;
+    expiryTriggeredRef.current = true;
+    setSessionExpired(true);
+    setSession(null);
+    setPendingPayment(null);
+    setOtpInputs({ 1: '', 2: '', 3: '' });
+    setOtpFeedback({});
+    setCouponInput('');
+    setCouponFeedback(null);
+    setErrorMsg(null);
+    setStep(1);
+    autoSentKeysRef.current.clear();
+    if (notifyServer) {
+      void fetch('/api/innovation-challenge-2027/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'expire' }),
+      }).catch(() => {});
+    }
+  }, []);
+
+  const handleRestartAfterExpiry = useCallback(() => {
+    expiryTriggeredRef.current = false;
+    lastActivityRef.current = Date.now();
+    lastHeartbeatSentRef.current = Date.now();
+    setSessionExpired(false);
+    setSession(null);
+    setPendingPayment(null);
+    setErrorMsg(null);
+    setTeamName('');
+    setProjectTitle('');
+    setProjectDescription('');
+    setAwsAck(false);
+    setParticipants(EMPTY_PARTICIPANTS);
+    setStep3EmailConfirmed({});
+    setStep(1);
+  }, []);
+
+  // 2-minute inactivity timeout for active registration sessions (DRAFT / VERIFYING / unsaved form).
+  // Pauses on Confirmation, PPT Submission tab, Registration Closed, and while Razorpay payment is open/pending.
+  useEffect(() => {
+    const isActiveRegistration =
+      viewMode === 'register' &&
+      !loadingSession &&
+      !sessionExpired &&
+      !confirmation &&
+      registrationOpen !== false &&
+      !checkoutOpenRef.current &&
+      (!session || session.status === 'DRAFT' || session.status === 'VERIFYING');
+
+    if (!isActiveRegistration) return;
+
+    const INACTIVITY_MS = 2 * 60 * 1000;
+    const HEARTBEAT_MS = 30 * 1000;
+    if (lastActivityRef.current === 0) {
+      lastActivityRef.current = Date.now();
+    }
+    lastHeartbeatSentRef.current = Date.now();
+    let dirtySinceHeartbeat = false;
+
+    const markActivity = () => {
+      lastActivityRef.current = Date.now();
+      dirtySinceHeartbeat = true;
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'keydown',
+      'input',
+      'pointerdown',
+      'mousedown',
+      'change',
+      'submit',
+      'touchstart',
+      'scroll',
+    ];
+    for (const evt of events) {
+      window.addEventListener(evt, markActivity, { passive: true });
+    }
+
+    const timer = window.setInterval(() => {
+      if (checkoutOpenRef.current) {
+        lastActivityRef.current = Date.now();
+        return;
+      }
+      const now = Date.now();
+      if (now - lastActivityRef.current >= INACTIVITY_MS) {
+        handleSessionExpired(true);
+        return;
+      }
+      if (
+        session &&
+        (session.status === 'DRAFT' || session.status === 'VERIFYING') &&
+        dirtySinceHeartbeat &&
+        now - lastHeartbeatSentRef.current >= HEARTBEAT_MS
+      ) {
+        dirtySinceHeartbeat = false;
+        lastHeartbeatSentRef.current = now;
+        void fetch('/api/innovation-challenge-2027/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'heartbeat', registrationId: session.registrationId }),
+        })
+          .then(async (res) => {
+            if (res.status === 401) {
+              const data = await res.json().catch(() => ({}));
+              if (data?.code === 'SESSION_EXPIRED') {
+                handleSessionExpired(false);
+              }
+            }
+          })
+          .catch(() => {});
+      }
+    }, 2000);
+
+    return () => {
+      window.clearInterval(timer);
+      for (const evt of events) {
+        window.removeEventListener(evt, markActivity);
+      }
+    };
+  }, [viewMode, loadingSession, sessionExpired, confirmation, registrationOpen, session, handleSessionExpired]);
 
   const hydrateFromSession = useCallback((s: PublicRegistrationSessionView) => {
     const resolvedSize: TeamSize = s.teamSize === 2 ? 2 : s.participants.length === 2 ? 2 : 3;
@@ -1160,9 +1287,10 @@ export default function Ic27RegistrationClient() {
       const timer = window.setTimeout(() => controller.abort(), timeoutMs);
       try {
         const r = await fetch(url, { cache: 'no-store', signal: controller.signal });
-        return r.ok ? await r.json() : null;
+        const json = await r.json().catch(() => null);
+        return { status: r.status, ok: r.ok, data: json };
       } catch {
-        return null;
+        return { status: 0, ok: false, data: null };
       } finally {
         window.clearTimeout(timer);
       }
@@ -1178,8 +1306,9 @@ export default function Ic27RegistrationClient() {
 
     // Fetch public config and session independently so neither blocks the other
     fetchJsonWithTimeout('/api/innovation-challenge-2027/public-status', 6000)
-      .then((statusData) => {
+      .then((res) => {
         if (!active) return;
+        const statusData = res.ok ? res.data : null;
         if (wantsPptHash) setViewMode('ppt');
         if (preselectedTheme) setThemeId(preselectedTheme);
         if (statusData) {
@@ -1194,8 +1323,13 @@ export default function Ic27RegistrationClient() {
       });
 
     fetchJsonWithTimeout('/api/innovation-challenge-2027/session', 6000)
-      .then((sessionData) => {
+      .then((res) => {
         if (!active) return;
+        if (res.status === 401 && res.data?.code === 'SESSION_EXPIRED') {
+          handleSessionExpired(false);
+          return;
+        }
+        const sessionData = res.ok ? res.data : null;
         const s = sessionData?.session as PublicRegistrationSessionView | null;
         if (s) {
           hydrateFromSession(s);
@@ -1241,7 +1375,7 @@ export default function Ic27RegistrationClient() {
       active = false;
       window.clearTimeout(unblockTimer);
     };
-  }, [hydrateFromSession]);
+  }, [hydrateFromSession, handleSessionExpired]);
 
   function updateParticipant(slot: 1 | 2 | 3, field: keyof ParticipantFormState, value: string) {
     setParticipants((prev) => prev.map((p) => (p.slot === slot ? { ...p, [field]: value } : p)));
@@ -1316,6 +1450,10 @@ export default function Ic27RegistrationClient() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 401 && data?.code === 'SESSION_EXPIRED') {
+          handleSessionExpired(false);
+          return;
+        }
         setErrorMsg(data.error || 'Could not save registration details.');
         return;
       }
@@ -1368,6 +1506,10 @@ export default function Ic27RegistrationClient() {
         });
         const data = await res.json();
         if (!res.ok) {
+          if (res.status === 401 && data?.code === 'SESSION_EXPIRED') {
+            handleSessionExpired(false);
+            return;
+          }
           setOtpFeedback((f) => ({
             ...f,
             [slot]: { type: 'err', text: data.error || 'Failed to send code.' },
@@ -1403,7 +1545,7 @@ export default function Ic27RegistrationClient() {
         setOtpBusy((b) => ({ ...b, [slot]: false }));
       }
     },
-    [session, hydrateFromSession]
+    [session, hydrateFromSession, handleSessionExpired]
   );
 
   // Automatically send the first OTP when entering Step 04 for each unverified email.
@@ -1463,6 +1605,10 @@ export default function Ic27RegistrationClient() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 401 && data?.code === 'SESSION_EXPIRED') {
+          handleSessionExpired(false);
+          return;
+        }
         setOtpFeedback((f) => ({ ...f, [slot]: { type: 'err', text: data.error || 'Verification failed.' } }));
         return;
       }
@@ -1639,6 +1785,10 @@ export default function Ic27RegistrationClient() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 401 && data?.code === 'SESSION_EXPIRED') {
+          handleSessionExpired(false);
+          return;
+        }
         setErrorMsg(data.error || 'Could not complete registration.');
         return;
       }
@@ -1855,8 +2005,35 @@ export default function Ic27RegistrationClient() {
               </div>
             )}
 
+            {/* Session Expired */}
+            {viewMode === 'register' && !loadingSession && sessionExpired && !confirmation && (
+              <div className="border-t-2 border-[#E8491D] bg-[#FAF8F3] p-8 sm:p-10 space-y-5" role="alert">
+                <div className="hn-mono text-[11px] uppercase tracking-[0.18em] text-[#E8491D] font-semibold">
+                  Inactivity Timeout
+                </div>
+                <h1 className="hn-display font-bold text-3xl tracking-[-0.02em] text-[#0A0A0C]">
+                  Session Expired – Please Start Again
+                </h1>
+                <p className="text-sm text-[#5C574F] max-w-xl leading-relaxed">
+                  For your security, your registration session expired after 2 minutes of inactivity and your temporary session token has been invalidated. Please start a fresh registration to continue.
+                </p>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleRestartAfterExpiry}
+                    className="hn-btn-primary"
+                  >
+                    Start Again &rarr;
+                  </button>
+                  <Link href="/innovation-challenge-2027" className="hn-btn-outline-light">
+                    &larr; Return Home
+                  </Link>
+                </div>
+              </div>
+            )}
+
             {/* Closed */}
-            {viewMode === 'register' && !loadingSession && registrationOpen === false && !confirmation && (
+            {viewMode === 'register' && !loadingSession && !sessionExpired && registrationOpen === false && !confirmation && (
               <div className="border-t-2 border-[#E8491D] bg-[#FAF8F3] p-10 space-y-4">
                 <h1 className="hn-display font-bold text-3xl text-[#0A0A0C]">Registration Closed</h1>
                 <p className="text-sm text-[#5C574F]">
@@ -1964,7 +2141,7 @@ export default function Ic27RegistrationClient() {
             )}
 
             {/* Active 5-Step Registration Flow */}
-            {viewMode === 'register' && !loadingSession && registrationOpen !== false && !confirmation && (
+            {viewMode === 'register' && !loadingSession && !sessionExpired && registrationOpen !== false && !confirmation && (
               <div className="space-y-8">
                 {/* Step Progress Rail */}
                 <nav aria-label="Registration steps" className="grid grid-cols-5 border-b border-[#0A0A0C]/14 gap-2">

@@ -59,6 +59,7 @@ import type {
 } from '@/types/innovationChallenge';
 
 export const IC27_SESSION_COOKIE = 'ic27_reg_session';
+export const SESSION_INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes of inactivity
 export const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const OTP_MAX_ATTEMPTS = 5;
@@ -723,6 +724,10 @@ export async function saveRegistrationDraft(
           'LOCKED_PAYMENT_PENDING'
         );
       }
+      if (isRegistrationInactiveExpired(candidate)) {
+        await expireRegistrationSession(candidate, 'inactivity_timeout', input.ipAddress);
+        throw new ServiceError('Session Expired – Please Start Again', 401, 'SESSION_EXPIRED');
+      }
       existing = candidate;
     }
   }
@@ -874,9 +879,57 @@ export async function saveRegistrationDraft(
   return { registration, sessionToken, publicView };
 }
 
+function isInactivityExpirableStatus(status: RegistrationStatus): boolean {
+  return status === 'DRAFT' || status === 'VERIFYING';
+}
+
+function isRegistrationInactiveExpired(reg: Pick<InnovationRegistration, 'status' | 'updatedAt' | 'createdAt'>): boolean {
+  if (!isInactivityExpirableStatus(reg.status)) return false;
+  const lastMs = new Date(reg.updatedAt || reg.createdAt).getTime();
+  if (!Number.isFinite(lastMs)) return false;
+  return Date.now() - lastMs >= SESSION_INACTIVITY_TIMEOUT_MS;
+}
+
+async function expireRegistrationSession(
+  reg: InnovationRegistration,
+  reason: 'inactivity_timeout' | 'client_timeout',
+  ipAddress = ''
+): Promise<void> {
+  if (!isInactivityExpirableStatus(reg.status)) return;
+  const nowIso = new Date().toISOString();
+  const revokedHash = crypto
+    .createHash('sha256')
+    .update(`REVOKED:${crypto.randomBytes(32).toString('hex')}`)
+    .digest('hex');
+
+  const invalidated = await innovationChallengeDb.invalidateRegistrationSession(
+    reg.id,
+    revokedHash,
+    nowIso
+  );
+  if (!invalidated) return;
+
+  await Promise.all([
+    innovationChallengeDb.invalidateOpenOtpsForSlot(reg.id, 1),
+    innovationChallengeDb.invalidateOpenOtpsForSlot(reg.id, 2),
+    innovationChallengeDb.invalidateOpenOtpsForSlot(reg.id, 3),
+  ]);
+
+  await logAudit({
+    registrationId: reg.id,
+    action: 'SESSION_EXPIRED_INACTIVITY',
+    actor: reg.participants[0]?.email || 'SYSTEM',
+    actorType: 'SYSTEM',
+    details: `Registration session invalidated after inactivity timeout (${reason}).`,
+    metadata: { reason, timeoutMs: SESSION_INACTIVITY_TIMEOUT_MS },
+    ipAddress,
+  });
+}
+
 export async function getAuthorizedSession(
   registrationId: string,
-  sessionToken: string | null | undefined
+  sessionToken: string | null | undefined,
+  options?: { ipAddress?: string }
 ): Promise<InnovationRegistration> {
   if (!registrationId) {
     throw new ServiceError('Registration session ID is required.', 400, 'MISSING_SESSION');
@@ -888,7 +941,46 @@ export async function getAuthorizedSession(
   if (!verifySessionTokenMatch(reg, sessionToken)) {
     throw new ServiceError('Invalid registration session.', 403, 'INVALID_SESSION');
   }
+  if (isRegistrationInactiveExpired(reg)) {
+    await expireRegistrationSession(reg, 'inactivity_timeout', options?.ipAddress || '');
+    throw new ServiceError('Session Expired – Please Start Again', 401, 'SESSION_EXPIRED');
+  }
   return reg;
+}
+
+export async function touchAuthorizedSessionActivity(params: {
+  registrationId: string;
+  sessionToken: string | null | undefined;
+  ipAddress: string;
+}): Promise<{ active: true; lastActivityAt: string; expiresAt: string; timeoutMs: number }> {
+  const reg = await getAuthorizedSession(params.registrationId, params.sessionToken, {
+    ipAddress: params.ipAddress,
+  });
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (isInactivityExpirableStatus(reg.status)) {
+    await innovationChallengeDb.touchRegistrationActivity(reg.id, nowIso);
+  }
+  return {
+    active: true,
+    lastActivityAt: nowIso,
+    expiresAt: new Date(nowMs + SESSION_INACTIVITY_TIMEOUT_MS).toISOString(),
+    timeoutMs: SESSION_INACTIVITY_TIMEOUT_MS,
+  };
+}
+
+export async function expireAuthorizedSession(params: {
+  registrationId: string;
+  sessionToken: string | null | undefined;
+  ipAddress: string;
+}): Promise<{ expired: true }> {
+  if (params.registrationId && params.sessionToken) {
+    const reg = await innovationChallengeDb.getRegistrationById(params.registrationId);
+    if (reg && verifySessionTokenMatch(reg, params.sessionToken) && isInactivityExpirableStatus(reg.status)) {
+      await expireRegistrationSession(reg, 'client_timeout', params.ipAddress);
+    }
+  }
+  return { expired: true };
 }
 
 export async function issueOtpForParticipant(params: {
