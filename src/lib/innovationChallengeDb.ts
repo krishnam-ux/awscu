@@ -2224,6 +2224,158 @@ export const innovationChallengeDb = {
     );
   },
 
+  /**
+   * Atomically marks a payment transaction and its registration as FAILED at the
+   * SQL level without EVER overwriting an already-CAPTURED payment or CONFIRMED
+   * registration. Uses row-level FOR UPDATE locking + WHERE status <> 'CAPTURED'
+   * defense-in-depth, and treats duplicate failed webhook deliveries idempotently.
+   */
+  async markPaymentFailedAtomically(params: {
+    orderId: string;
+    registrationId: string;
+    paymentId: string | null;
+    failureCode: string;
+    failureDescription: string;
+    webhookEventId?: string | null;
+    updatedAt: string;
+  }): Promise<{
+    updated: boolean;
+    alreadyCaptured: boolean;
+    duplicate: boolean;
+    payment: PaymentTransactionRecord | null;
+  }> {
+    const eventId = params.webhookEventId || null;
+
+    if (memoryModeEnabled) {
+      const payment = memoryStore.payments.find(
+        (p) => p.gatewayOrderId === params.orderId && p.registrationId === params.registrationId
+      );
+      if (!payment) {
+        return { updated: false, alreadyCaptured: false, duplicate: false, payment: null };
+      }
+      if (payment.status === 'CAPTURED') {
+        return { updated: false, alreadyCaptured: true, duplicate: true, payment: clone(payment) };
+      }
+      const isDuplicateFail =
+        payment.status === 'FAILED' &&
+        ((eventId && payment.webhookEventId === eventId) ||
+          (!eventId && payment.failureCode === params.failureCode));
+      if (isDuplicateFail) {
+        return { updated: false, alreadyCaptured: false, duplicate: true, payment: clone(payment) };
+      }
+      payment.status = 'FAILED';
+      payment.gatewayPaymentId = params.paymentId || payment.gatewayPaymentId;
+      payment.failureCode = params.failureCode;
+      payment.failureDescription = params.failureDescription;
+      payment.webhookEventId = eventId || payment.webhookEventId;
+      payment.updatedAt = params.updatedAt;
+
+      const reg = memoryStore.registrations.find((r) => r.id === params.registrationId);
+      if (reg && reg.paymentStatus !== 'CAPTURED' && reg.status !== 'CONFIRMED') {
+        reg.paymentStatus = 'FAILED';
+        reg.updatedAt = params.updatedAt;
+      }
+      return { updated: true, alreadyCaptured: false, duplicate: false, payment: clone(payment) };
+    }
+
+    if (shouldUsePostgres()) {
+      const sql = await getIc27Postgres();
+      return sql.begin(async (tx: typeof sql) => {
+        const lockedRows = await tx`
+          SELECT * FROM ic27_payment_transactions
+          WHERE gateway_order_id = ${params.orderId}
+            AND registration_id = ${params.registrationId}
+          FOR UPDATE
+        `;
+        if (lockedRows.length === 0) {
+          return { updated: false, alreadyCaptured: false, duplicate: false, payment: null };
+        }
+        const existing = mapPaymentRow(lockedRows[0]);
+        if (existing.status === 'CAPTURED') {
+          return { updated: false, alreadyCaptured: true, duplicate: true, payment: existing };
+        }
+        const isDuplicateFail =
+          existing.status === 'FAILED' &&
+          ((eventId && existing.webhookEventId === eventId) ||
+            (!eventId && existing.failureCode === params.failureCode));
+        if (isDuplicateFail) {
+          return { updated: false, alreadyCaptured: false, duplicate: true, payment: existing };
+        }
+
+        const updatedRows = await tx`
+          UPDATE ic27_payment_transactions
+          SET status = 'FAILED',
+              gateway_payment_id = COALESCE(${params.paymentId}, gateway_payment_id),
+              failure_code = ${params.failureCode},
+              failure_description = ${params.failureDescription},
+              webhook_event_id = COALESCE(${eventId}, webhook_event_id),
+              updated_at = ${params.updatedAt}
+          WHERE id = ${existing.id}
+            AND status <> 'CAPTURED'
+          RETURNING *
+        `;
+        if (updatedRows.length === 0) {
+          return { updated: false, alreadyCaptured: true, duplicate: true, payment: existing };
+        }
+
+        await tx`
+          UPDATE ic27_registrations
+          SET payment_status = 'FAILED',
+              updated_at = ${params.updatedAt}
+          WHERE id = ${params.registrationId}
+            AND payment_status <> 'CAPTURED'
+            AND status <> 'CONFIRMED'
+        `;
+
+        return {
+          updated: true,
+          alreadyCaptured: false,
+          duplicate: false,
+          payment: mapPaymentRow(updatedRows[0]),
+        };
+      });
+    }
+
+    return withCollectionLock(FILES.payments, () =>
+      withCollectionLock(FILES.registrations, async () => {
+        const payments = await readJsonFile<PaymentTransactionRecord[]>(FILES.payments, []);
+        const payment = payments.find(
+          (p) => p.gatewayOrderId === params.orderId && p.registrationId === params.registrationId
+        );
+        if (!payment) {
+          return { updated: false, alreadyCaptured: false, duplicate: false, payment: null };
+        }
+        if (payment.status === 'CAPTURED') {
+          return { updated: false, alreadyCaptured: true, duplicate: true, payment };
+        }
+        const isDuplicateFail =
+          payment.status === 'FAILED' &&
+          ((eventId && payment.webhookEventId === eventId) ||
+            (!eventId && payment.failureCode === params.failureCode));
+        if (isDuplicateFail) {
+          return { updated: false, alreadyCaptured: false, duplicate: true, payment };
+        }
+        payment.status = 'FAILED';
+        payment.gatewayPaymentId = params.paymentId || payment.gatewayPaymentId;
+        payment.failureCode = params.failureCode;
+        payment.failureDescription = params.failureDescription;
+        payment.webhookEventId = eventId || payment.webhookEventId;
+        payment.updatedAt = params.updatedAt;
+
+        const regs = await readJsonFile<InnovationRegistration[]>(FILES.registrations, []);
+        const reg = regs.find((r) => r.id === params.registrationId);
+        if (reg && reg.paymentStatus !== 'CAPTURED' && reg.status !== 'CONFIRMED') {
+          reg.paymentStatus = 'FAILED';
+          reg.updatedAt = params.updatedAt;
+          await writeJsonFile(FILES.registrations, regs);
+        }
+        await writeJsonFile(FILES.payments, payments);
+
+        return { updated: true, alreadyCaptured: false, duplicate: false, payment };
+      })
+    );
+  },
+
   async enqueueEmailOutbox(
     entries: Array<{
       idempotencyKey: string;

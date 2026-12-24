@@ -529,6 +529,197 @@ describe('Razorpay Standard Web Checkout Integration & Hardening', () => {
     assert.equal(r3.state, 'PAYMENT_REQUIRED');
   });
 
+  it('captured followed by failed never overwrites CAPTURED and preserves BUILD50 + outbox', async () => {
+    const { registration, sessionToken } = await setupVerifiedPaidTeam('Cap Then Fail Squad', [
+      'cf1@ext.edu',
+      'cf2@ext.edu',
+      'cf3@ext.edu',
+    ]);
+    await validateAndApplyCoupon({ registrationId: registration.id, sessionToken, couponCode: 'BUILD50', ipAddress: '127.0.0.1' });
+    await finalizeRegistration({
+      registrationId: registration.id,
+      sessionToken,
+      ipAddress: '127.0.0.1',
+      __forceGatewayModeForTest: 'SANDBOX',
+      __createOrderOverride: async ({ amountPaise, currency }) => ({ id: 'order_cap_then_fail', amount: amountPaise, currency }),
+    });
+
+    const capBody = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_cf_1', order_id: 'order_cap_then_fail', amount: 15000, currency: 'INR' } } } });
+    const failBody = JSON.stringify({ event: 'payment.failed', payload: { payment: { entity: { id: 'pay_cf_2', order_id: 'order_cap_then_fail', amount: 15000, currency: 'INR', error_code: 'GATEWAY_ERROR', error_description: 'Late failure' } } } });
+
+    let confirms = 0;
+    let receipts = 0;
+    const capRes = await processRazorpayWebhook({
+      rawBody: capBody,
+      signatureHeader: signWebhook(capBody, testWebhookSecret),
+      eventIdHeader: 'evt_cf_cap',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+      __sendConfirmationOverride: async () => { confirms += 1; return { deliveryStatus: 'SENT' }; },
+      __sendReceiptOverride: async () => { receipts += 1; return { deliveryStatus: 'SENT' }; },
+    });
+    assert.equal(capRes.status, 'CONFIRMED');
+
+    const failRes = await processRazorpayWebhook({
+      rawBody: failBody,
+      signatureHeader: signWebhook(failBody, testWebhookSecret),
+      eventIdHeader: 'evt_cf_fail',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+    });
+    assert.equal(failRes.duplicate, true);
+    assert.equal(failRes.status, 'IGNORED_ALREADY_CAPTURED');
+
+    const reg = await innovationChallengeDb.getRegistrationById(registration.id);
+    const pay = await innovationChallengeDb.findPaymentByOrderId('order_cap_then_fail');
+    assert.equal(reg?.status, 'CONFIRMED');
+    assert.equal(reg?.paymentStatus, 'CAPTURED');
+    assert.equal(pay?.status, 'CAPTURED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
+    assert.equal(confirms, 1);
+    assert.equal(receipts, 1);
+    const outbox = await innovationChallengeDb.listEmailOutboxForRegistration(registration.id);
+    assert.equal(outbox.length, 2);
+    assert.ok(outbox.every((o) => o.status === 'SENT'));
+  });
+
+  it('failed followed by captured transitions cleanly and increments BUILD50 once', async () => {
+    const { registration, sessionToken } = await setupVerifiedPaidTeam('Fail Then Cap Squad', [
+      'fc1@ext.edu',
+      'fc2@ext.edu',
+      'fc3@ext.edu',
+    ]);
+    await validateAndApplyCoupon({ registrationId: registration.id, sessionToken, couponCode: 'BUILD50', ipAddress: '127.0.0.1' });
+    await finalizeRegistration({
+      registrationId: registration.id,
+      sessionToken,
+      ipAddress: '127.0.0.1',
+      __forceGatewayModeForTest: 'SANDBOX',
+      __createOrderOverride: async ({ amountPaise, currency }) => ({ id: 'order_fail_then_cap', amount: amountPaise, currency }),
+    });
+
+    const failBody = JSON.stringify({ event: 'payment.failed', payload: { payment: { entity: { id: 'pay_fc_1', order_id: 'order_fail_then_cap', amount: 15000, currency: 'INR', error_code: 'BAD_REQUEST_ERROR', error_description: 'Declined' } } } });
+    const capBody = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_fc_2', order_id: 'order_fail_then_cap', amount: 15000, currency: 'INR' } } } });
+
+    const failRes = await processRazorpayWebhook({
+      rawBody: failBody,
+      signatureHeader: signWebhook(failBody, testWebhookSecret),
+      eventIdHeader: 'evt_fc_fail',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+    });
+    assert.equal(failRes.status, 'FAILED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 0);
+
+    let confirms = 0;
+    let receipts = 0;
+    const capRes = await processRazorpayWebhook({
+      rawBody: capBody,
+      signatureHeader: signWebhook(capBody, testWebhookSecret),
+      eventIdHeader: 'evt_fc_cap',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+      __sendConfirmationOverride: async () => { confirms += 1; return { deliveryStatus: 'SENT' }; },
+      __sendReceiptOverride: async () => { receipts += 1; return { deliveryStatus: 'SENT' }; },
+    });
+    assert.equal(capRes.status, 'CONFIRMED');
+    assert.equal((await innovationChallengeDb.getRegistrationById(registration.id))?.paymentStatus, 'CAPTURED');
+    assert.equal((await innovationChallengeDb.findPaymentByOrderId('order_fail_then_cap'))?.status, 'CAPTURED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
+    assert.equal(confirms, 1);
+    assert.equal(receipts, 1);
+  });
+
+  it('simultaneous captured and failed webhooks leave final state strictly CAPTURED with single coupon + outbox', async () => {
+    const { registration, sessionToken } = await setupVerifiedPaidTeam('Simultaneous CapFail Squad', [
+      'sc1@ext.edu',
+      'sc2@ext.edu',
+      'sc3@ext.edu',
+    ]);
+    await validateAndApplyCoupon({ registrationId: registration.id, sessionToken, couponCode: 'BUILD50', ipAddress: '127.0.0.1' });
+    await finalizeRegistration({
+      registrationId: registration.id,
+      sessionToken,
+      ipAddress: '127.0.0.1',
+      __forceGatewayModeForTest: 'SANDBOX',
+      __createOrderOverride: async ({ amountPaise, currency }) => ({ id: 'order_sim_cap_fail', amount: amountPaise, currency }),
+    });
+
+    const capBody = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_sc_cap', order_id: 'order_sim_cap_fail', amount: 15000, currency: 'INR' } } } });
+    const failBody = JSON.stringify({ event: 'payment.failed', payload: { payment: { entity: { id: 'pay_sc_fail', order_id: 'order_sim_cap_fail', amount: 15000, currency: 'INR', error_code: 'DECLINED', error_description: 'Race failure' } } } });
+
+    let confirms = 0;
+    let receipts = 0;
+    await Promise.all([
+      processRazorpayWebhook({
+        rawBody: capBody,
+        signatureHeader: signWebhook(capBody, testWebhookSecret),
+        eventIdHeader: 'evt_sc_cap',
+        ipAddress: '127.0.0.1',
+        __webhookSecretOverride: testWebhookSecret,
+        __sendConfirmationOverride: async () => { confirms += 1; return { deliveryStatus: 'SENT' }; },
+        __sendReceiptOverride: async () => { receipts += 1; return { deliveryStatus: 'SENT' }; },
+      }),
+      processRazorpayWebhook({
+        rawBody: failBody,
+        signatureHeader: signWebhook(failBody, testWebhookSecret),
+        eventIdHeader: 'evt_sc_fail',
+        ipAddress: '127.0.0.1',
+        __webhookSecretOverride: testWebhookSecret,
+      }),
+    ]);
+
+    const reg = await innovationChallengeDb.getRegistrationById(registration.id);
+    const pay = await innovationChallengeDb.findPaymentByOrderId('order_sim_cap_fail');
+    assert.equal(reg?.status, 'CONFIRMED');
+    assert.equal(reg?.paymentStatus, 'CAPTURED');
+    assert.equal(pay?.status, 'CAPTURED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 1);
+    assert.equal(confirms, 1);
+    assert.equal(receipts, 1);
+    const outbox = await innovationChallengeDb.listEmailOutboxForRegistration(registration.id);
+    assert.equal(outbox.length, 2);
+  });
+
+  it('duplicate failed webhook delivery is idempotent and does not consume BUILD50', async () => {
+    const { registration, sessionToken } = await setupVerifiedPaidTeam('Dup Fail Squad', [
+      'df1@ext.edu',
+      'df2@ext.edu',
+      'df3@ext.edu',
+    ]);
+    await validateAndApplyCoupon({ registrationId: registration.id, sessionToken, couponCode: 'BUILD50', ipAddress: '127.0.0.1' });
+    await finalizeRegistration({
+      registrationId: registration.id,
+      sessionToken,
+      ipAddress: '127.0.0.1',
+      __forceGatewayModeForTest: 'SANDBOX',
+      __createOrderOverride: async ({ amountPaise, currency }) => ({ id: 'order_dup_fail', amount: amountPaise, currency }),
+    });
+
+    const failBody = JSON.stringify({ event: 'payment.failed', payload: { payment: { entity: { id: 'pay_df_1', order_id: 'order_dup_fail', amount: 15000, currency: 'INR', error_code: 'DECLINED', error_description: 'Insufficient balance' } } } });
+    const f1 = await processRazorpayWebhook({
+      rawBody: failBody,
+      signatureHeader: signWebhook(failBody, testWebhookSecret),
+      eventIdHeader: 'evt_df_1',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+    });
+    const f2 = await processRazorpayWebhook({
+      rawBody: failBody,
+      signatureHeader: signWebhook(failBody, testWebhookSecret),
+      eventIdHeader: 'evt_df_1',
+      ipAddress: '127.0.0.1',
+      __webhookSecretOverride: testWebhookSecret,
+    });
+    assert.equal(f1.status, 'FAILED');
+    assert.equal(f2.duplicate, true);
+    assert.equal(f2.status, 'ALREADY_FAILED');
+    assert.equal((await innovationChallengeDb.getCouponByCode('BUILD50'))?.usedCount, 0);
+    assert.equal((await innovationChallengeDb.findPaymentByOrderId('order_dup_fail'))?.status, 'FAILED');
+    const logs = await innovationChallengeDb.listAuditLogs({ registrationId: registration.id });
+    assert.equal(logs.filter((l) => l.action === 'PAYMENT_FAILED').length, 1);
+  });
+
   it('invalid webhook signature still returns 401 when audit database is unavailable', async () => {
     const origAppend = innovationChallengeDb.appendAuditLog;
     innovationChallengeDb.appendAuditLog = async () => {

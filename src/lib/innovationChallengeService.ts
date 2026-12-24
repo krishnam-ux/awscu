@@ -1875,32 +1875,40 @@ export async function processRazorpayWebhook(
     return { ok: true, handled: true, status: 'CONFIRMED' };
   }
 
-  // Handle failed events
+  // Handle failed events atomically (never overwrites CAPTURED / CONFIRMED)
   if (eventType === 'payment.failed') {
-    if (txRecord.status === 'CAPTURED') {
-      return { ok: true, handled: true, duplicate: true, status: 'IGNORED_ALREADY_CAPTURED' };
-    }
-    txRecord.status = 'FAILED';
-    txRecord.gatewayPaymentId = paymentId || txRecord.gatewayPaymentId;
-    txRecord.failureCode = paymentEntity?.error_code ? String(paymentEntity.error_code) : 'FAILED';
-    txRecord.failureDescription = paymentEntity?.error_description
+    const failureCode = paymentEntity?.error_code ? String(paymentEntity.error_code) : 'FAILED';
+    const failureDescription = paymentEntity?.error_description
       ? String(paymentEntity.error_description)
       : 'Payment failed at gateway.';
-    txRecord.webhookEventId = eventId || txRecord.webhookEventId;
-    txRecord.updatedAt = now;
-    await innovationChallengeDb.savePaymentTransaction(txRecord);
 
-    reg.paymentStatus = 'FAILED';
-    reg.updatedAt = now;
-    await innovationChallengeDb.createOrUpdateDraft(reg);
+    const failOutcome = await innovationChallengeDb.markPaymentFailedAtomically({
+      orderId,
+      registrationId: reg.id,
+      paymentId: paymentId || txRecord.gatewayPaymentId,
+      failureCode,
+      failureDescription,
+      webhookEventId: eventId || null,
+      updatedAt: now,
+    });
+
+    if (failOutcome.alreadyCaptured) {
+      return { ok: true, handled: true, duplicate: true, status: 'IGNORED_ALREADY_CAPTURED' };
+    }
+    if (!failOutcome.updated && failOutcome.duplicate) {
+      return { ok: true, handled: true, duplicate: true, status: 'ALREADY_FAILED' };
+    }
+    if (!failOutcome.updated) {
+      return { ok: true, handled: false, status: 'ORDER_NOT_FOUND' };
+    }
 
     await logAudit({
       registrationId: reg.id,
       action: 'PAYMENT_FAILED',
       actor: 'RAZORPAY',
       actorType: 'WEBHOOK',
-      details: `Payment failed for ${reg.registrationCode}: ${txRecord.failureDescription}`,
-      metadata: { orderId, paymentId, code: txRecord.failureCode },
+      details: `Payment failed for ${reg.registrationCode}: ${failureDescription}`,
+      metadata: { orderId, paymentId, code: failureCode, eventId },
       ipAddress: params.ipAddress,
     });
 
